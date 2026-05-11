@@ -5,7 +5,7 @@ __pycache__/
 *.egg-info/
 dist/
 build/
-*.egg
+# *.egg is NOT excluded — we need onnx_egglog/rules.egg tracked
 
 # Virtual environments
 .venv/
@@ -32,3 +32,4 @@ benchmark/models/
 
 # Pixi lock (platform-specific)
 pixi.lock
+yolo11n.pt

@@ -1,0 +1,261 @@
+;; =============================================================================
+;; ONNX Egglog Optimization Rules
+;; Self-contained: datatypes, rewrite rules, and cost model
+;;
+;; This file is the single source of optimization knowledge. No heuristics
+;; exist in the Python code — rules define the search space, the extraction
+;; engine selects the globally optimal program via costs.
+;;
+;; Convention:
+;;   - Datatype variants defined inside (datatype ...) use default cost (1 per node).
+;;   - Separate (constructor ...) declarations carry explicit :cost annotations
+;;     so the extractor can prefer fused operators over separate ones.
+;;   - Rule variables are plain identifiers (no $ prefix).
+;;   - Global let-bindings (added by the encoder) use $-prefixed names.
+;; =============================================================================
+
+;; ---------------------------------------------------------------------------
+;; 1. Auxiliary types
+;; ---------------------------------------------------------------------------
+
+;; Variable-length integer list (for Transpose perm, Squeeze/Unsqueeze axes).
+(datatype IntList
+  (INil)
+  (ICons i64 IntList))
+
+;; ---------------------------------------------------------------------------
+;; 2. ONNX operator datatypes (leaf nodes + structural ops with default cost)
+;; ---------------------------------------------------------------------------
+
+(datatype OnnxOp
+  ;; Leaf nodes — cost 1 each (default)
+  (Input String)              ; graph input by name
+  (Weight String)             ; initializer reference by name
+  (NoBias)                    ; sentinel for Conv without bias
+
+  ;; Shape / constant propagation helpers
+  (ShapeOf OnnxOp)            ; output of Shape op (opaque)
+  (Constant String)           ; named constant tensor
+)
+
+;; ---------------------------------------------------------------------------
+;; 3. Standard ONNX operators (separate constructors with explicit costs)
+;;
+;; Cost values are relative and reflect approximate compute expense.
+;; The absolute values don't matter — only ratios between a fused op
+;; and its constituent ops determine extraction preference.
+;; ---------------------------------------------------------------------------
+
+;; Conv2d: input, weight, bias_or_NoBias,
+;;         kH, kW, sH, sW, pT, pL, pB, pR, dH, dW, group
+(constructor Conv2d (OnnxOp OnnxOp OnnxOp i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64) OnnxOp :cost 10)
+
+;; BatchNorm: input, scale, bias, mean, var, epsilon
+(constructor BatchNorm (OnnxOp OnnxOp OnnxOp OnnxOp OnnxOp f64) OnnxOp :cost 5)
+
+;; Activations
+(constructor Relu (OnnxOp) OnnxOp :cost 1)
+(constructor Sigmoid (OnnxOp) OnnxOp :cost 2)
+(constructor Tanh (OnnxOp) OnnxOp :cost 2)
+
+;; Arithmetic (element-wise)
+(constructor Add (OnnxOp OnnxOp) OnnxOp :cost 2)
+(constructor Mul (OnnxOp OnnxOp) OnnxOp :cost 2)
+(constructor Sub (OnnxOp OnnxOp) OnnxOp :cost 2)
+(constructor Div (OnnxOp OnnxOp) OnnxOp :cost 2)
+
+;; Linear algebra
+(constructor MatMul (OnnxOp OnnxOp) OnnxOp :cost 8)
+;; Gemm: A, B, C, transA, transB, alpha, beta
+;; Cost 5: must be low enough that Gemm(5) + 4 literal args(4) = 9
+;; beats MatMul(8) + Add(2) = 10
+(constructor Gemm (OnnxOp OnnxOp OnnxOp i64 i64 f64 f64) OnnxOp :cost 5)
+
+;; Shape manipulation
+(constructor Reshape (OnnxOp OnnxOp) OnnxOp :cost 1)
+(constructor Transpose (OnnxOp IntList) OnnxOp :cost 2)
+(constructor Flatten (OnnxOp i64) OnnxOp :cost 1)
+(constructor Squeeze (OnnxOp IntList) OnnxOp :cost 1)
+(constructor Unsqueeze (OnnxOp IntList) OnnxOp :cost 1)
+
+;; Pooling
+;; MaxPool2d / AvgPool2d: input, kH, kW, sH, sW, pT, pL, pB, pR
+(constructor MaxPool2d (OnnxOp i64 i64 i64 i64 i64 i64 i64 i64) OnnxOp :cost 6)
+(constructor AvgPool2d (OnnxOp i64 i64 i64 i64 i64 i64 i64 i64) OnnxOp :cost 6)
+(constructor GlobalAvgPool (OnnxOp) OnnxOp :cost 4)
+
+;; Normalization
+(constructor Softmax (OnnxOp i64) OnnxOp :cost 4)
+(constructor LogSoftmax (OnnxOp i64) OnnxOp :cost 4)
+(constructor Log (OnnxOp) OnnxOp :cost 1)
+(constructor Exp (OnnxOp) OnnxOp :cost 2)
+(constructor Sqrt (OnnxOp) OnnxOp :cost 1)
+(constructor Pow (OnnxOp OnnxOp) OnnxOp :cost 2)
+(constructor Erf (OnnxOp) OnnxOp :cost 2)
+
+;; Reduction
+(constructor ReduceMean (OnnxOp IntList i64) OnnxOp :cost 4)
+
+;; Concatenation (binary — chain for N-ary)
+(constructor Concat2 (OnnxOp OnnxOp i64) OnnxOp :cost 2)
+
+;; No-op operators
+(constructor Identity (OnnxOp) OnnxOp :cost 0)
+(constructor Dropout (OnnxOp) OnnxOp :cost 0)
+
+;; Pad2d: input, pT, pL, pB, pR, mode (0=constant), constant_value
+(constructor Pad2d (OnnxOp i64 i64 i64 i64 i64 f64) OnnxOp :cost 2)
+
+;; Gather: input, indices, axis
+(constructor Gather (OnnxOp OnnxOp i64) OnnxOp :cost 2)
+
+;; Cast: input, to_dtype (ONNX TensorProto.DataType enum value)
+(constructor Cast (OnnxOp i64) OnnxOp :cost 1)
+
+;; Clip: input, min, max (as string keys for weight lookup)
+(constructor Clip (OnnxOp String String) OnnxOp :cost 1)
+
+;; Opaque fallback for unsupported ops (pass-through, not optimized)
+(constructor Opaque1 (String OnnxOp String) OnnxOp :cost 100)
+(constructor Opaque2 (String OnnxOp OnnxOp String) OnnxOp :cost 100)
+(constructor Opaque3 (String OnnxOp OnnxOp OnnxOp String) OnnxOp :cost 100)
+(constructor Opaque4 (String OnnxOp OnnxOp OnnxOp OnnxOp String) OnnxOp :cost 100)
+(constructor Opaque5 (String OnnxOp OnnxOp OnnxOp OnnxOp OnnxOp String) OnnxOp :cost 100)
+(constructor OpaqueN (String String) OnnxOp :cost 100)
+
+;; ---------------------------------------------------------------------------
+;; 4. Fused operators (lower cost than constituent ops)
+;; ---------------------------------------------------------------------------
+
+;; FusedConvBN: input, weight, bn_scale, bn_bias, bn_mean, bn_var, epsilon,
+;;              kH, kW, sH, sW, pT, pL, pB, pR, dH, dW, group
+;; Cost 10 vs Conv2d(10) + BatchNorm(5) = 15 → saves 5
+(constructor FusedConvBN (OnnxOp OnnxOp OnnxOp OnnxOp OnnxOp OnnxOp f64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64) OnnxOp :cost 10)
+
+;; FusedConvBNBias: input, weight, conv_bias, bn_scale, bn_bias, bn_mean, bn_var, epsilon,
+;;                  kH, kW, sH, sW, pT, pL, pB, pR, dH, dW, group
+;; Cost 10 vs Conv2d(10) + BatchNorm(5) = 15 → saves 5
+(constructor FusedConvBNBias (OnnxOp OnnxOp OnnxOp OnnxOp OnnxOp OnnxOp OnnxOp f64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64) OnnxOp :cost 10)
+
+;; ---------------------------------------------------------------------------
+;; 5. Fusion rules
+;; ---------------------------------------------------------------------------
+
+;; --- Conv + BatchNorm fusion (no bias) ---
+;; Precondition: Conv has NoBias → single fused Conv with recomputed weights
+(rewrite
+  (BatchNorm (Conv2d in w (NoBias) kH kW sH sW pT pL pB pR dH dW g)
+             sc bi mn vr eps)
+  (FusedConvBN in w sc bi mn vr eps kH kW sH sW pT pL pB pR dH dW g))
+
+;; --- Conv + BatchNorm fusion (with bias) ---
+;; Precondition: Conv has a bias tensor → BN absorbs the existing bias
+(rewrite
+  (BatchNorm (Conv2d in w cb kH kW sH sW pT pL pB pR dH dW g)
+             sc bi mn vr eps)
+  (FusedConvBNBias in w cb sc bi mn vr eps kH kW sH sW pT pL pB pR dH dW g)
+  :when ((!= cb (NoBias))))
+
+;; --- MatMul + Add → Gemm ---
+;; NOTE: This fusion is only valid when BOTH MatMul inputs are rank-2.
+;; It is handled by the standard onnx-optimizer's shape-aware pass
+;; ``fuse_matmul_add_bias_into_gemm`` in Phase 1 instead of here,
+;; because egglog lacks shape/rank information.
+;; Pattern: Add(MatMul(A, B), C) → Gemm(A, B, C, transA=0, transB=0, alpha=1, beta=1)
+;; (rewrite (Add (MatMul a b) c) (Gemm a b c 0 0 1.0 1.0))
+;; (rewrite (Add c (MatMul a b)) (Gemm a b c 0 0 1.0 1.0))
+
+;; --- Pad + Conv fusion ---
+;; Merge Pad amounts into Conv's padding attributes (constant pad mode = 0)
+(rewrite
+  (Conv2d (Pad2d in ppT ppL ppB ppR 0 0.0) w bias kH kW sH sW cpT cpL cpB cpR dH dW g)
+  (Conv2d in w bias kH kW sH sW (+ ppT cpT) (+ ppL cpL) (+ ppB cpB) (+ ppR cpR) dH dW g))
+
+;; --- Pad + MaxPool fusion ---
+(rewrite
+  (MaxPool2d (Pad2d in ppT ppL ppB ppR 0 0.0) kH kW sH sW cpT cpL cpB cpR)
+  (MaxPool2d in kH kW sH sW (+ ppT cpT) (+ ppL cpL) (+ ppB cpB) (+ ppR cpR)))
+
+;; --- Log + Softmax → LogSoftmax ---
+(rewrite (Log (Softmax x axis)) (LogSoftmax x axis))
+
+;; --- Transpose folding into Gemm ---
+;; NOTE: Also handled by the standard optimizer's ``fuse_transpose_into_gemm``
+;; pass since it requires Gemm nodes (which are created in Phase 1).
+;; Transpose([1,0]) on A → set transA=1
+;; (rewrite
+;;   (Gemm (Transpose a (ICons 1 (ICons 0 (INil)))) b c 0 tB al be)
+;;   (Gemm a b c 1 tB al be))
+
+;; Transpose([1,0]) on B → set transB=1
+;; (rewrite
+;;   (Gemm a (Transpose b (ICons 1 (ICons 0 (INil)))) c tA 0 al be)
+;;   (Gemm a b c tA 1 al be))
+
+;; --- Add bias into Conv ---
+;; Conv(NoBias) + Add(bias) → Conv(HasBias)
+;; (The Add must be adding a 1D bias broadcast over spatial dims)
+(rewrite
+  (Add (Conv2d in w (NoBias) kH kW sH sW pT pL pB pR dH dW g) bias)
+  (Conv2d in w bias kH kW sH sW pT pL pB pR dH dW g))
+
+;; ---------------------------------------------------------------------------
+;; 6. Elimination rules
+;; ---------------------------------------------------------------------------
+
+;; Identity and Dropout are no-ops in inference
+(rewrite (Identity x) x)
+(rewrite (Dropout x) x)
+
+;; ---------------------------------------------------------------------------
+;; 7. Consecutive operator fusion
+;; ---------------------------------------------------------------------------
+
+;; --- Consecutive Transpose ---
+;; Transpose([1,0]) applied twice → identity (2D)
+(rewrite
+  (Transpose (Transpose x (ICons 1 (ICons 0 (INil))))
+             (ICons 1 (ICons 0 (INil))))
+  x)
+
+;; NCHW → NHWC → NCHW round-trip (4D)
+(rewrite
+  (Transpose
+    (Transpose x (ICons 0 (ICons 2 (ICons 3 (ICons 1 (INil))))))
+    (ICons 0 (ICons 3 (ICons 1 (ICons 2 (INil))))))
+  x)
+
+;; NHWC → NCHW → NHWC round-trip (4D)
+(rewrite
+  (Transpose
+    (Transpose x (ICons 0 (ICons 3 (ICons 1 (ICons 2 (INil))))))
+    (ICons 0 (ICons 2 (ICons 3 (ICons 1 (INil))))))
+  x)
+
+;; --- Consecutive Reshape ---
+;; Reshape(Reshape(x, s1), s2) → Reshape(x, s2)
+(rewrite (Reshape (Reshape x _s1) s2) (Reshape x s2))
+
+;; --- Consecutive Flatten ---
+(rewrite (Flatten (Flatten x _a) b) (Flatten x b))
+
+;; --- Consecutive Cast (same target type) ---
+(rewrite (Cast (Cast x _t1) t2) (Cast x t2))
+
+;; ---------------------------------------------------------------------------
+;; 8. Algebraic identities
+;; ---------------------------------------------------------------------------
+
+;; SiLU recognition: x * Sigmoid(x) = SiLU(x) — not an ONNX op, but we can
+;; use it internally and the decoder maps it back to Mul+Sigmoid or a custom op.
+;; (Skipped — would require recognizing shared subexpression in pattern)
+
+;; Commutativity of Add — handled via explicit both-orderings in fusion rules
+;; above (e.g. Add(MatMul(a,b), c) AND Add(c, MatMul(a,b)) → Gemm).
+;; A general birewrite (Add x y) (Add y x) causes exponential e-graph blowup
+;; on models with many binary ops and is therefore DISABLED.
+
+;; Add bias into Conv (reverse operand order)
+(rewrite
+  (Add bias (Conv2d in w (NoBias) kH kW sH sW pT pL pB pR dH dW g))
+  (Conv2d in w bias kH kW sH sW pT pL pB pR dH dW g))

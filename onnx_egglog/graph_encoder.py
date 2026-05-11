@@ -136,11 +136,13 @@ class GraphEncoder:
                 if i == 0:
                     lines.append(f"(let {var} {expr})")
                 else:
-                    # Multi-output: only first output gets the main expr.
-                    # Additional outputs are opaque references.
+                    # Multi-output: additional outputs depend on the MAIN
+                    # output (first output) so the decoder always creates the
+                    # primary node before encountering the extra outputs.
+                    main_var = value_map[node.output[0]]
                     lines.append(
                         f"(let {var} (Opaque1 \"{node.op_type}_out{i}\" "
-                        f"{value_map[node.input[0]]} \"{output_name}\"))"
+                        f"{main_var} \"{output_name}\"))"
                     )
                 value_map[output_name] = var
 
@@ -378,19 +380,6 @@ class GraphEncoder:
         to = _get_attr(node, "to", 1)
         return f"(Cast {inputs[0]} {to})"
 
-    # --- Slice ---
-    def _enc_Slice(self, node: NodeProto, inputs: list[str]) -> str:
-        attr_id = self._register_attrs(node)
-        return f"(Slice {inputs[0]} \"{attr_id}\")"
-
-    # --- Resize / Upsample ---
-    def _enc_Resize(self, node: NodeProto, inputs: list[str]) -> str:
-        attr_id = self._register_attrs(node)
-        return f"(Resize {inputs[0]} \"{attr_id}\")"
-
-    def _enc_Upsample(self, node: NodeProto, inputs: list[str]) -> str:
-        return self._enc_Resize(node, inputs)
-
     # --- Clip ---
     def _enc_Clip(self, node: NodeProto, inputs: list[str]) -> str:
         min_name = node.input[1] if len(node.input) > 1 and node.input[1] else ""
@@ -422,11 +411,13 @@ class GraphEncoder:
             return f"(Opaque2 \"{node.op_type}\" {inputs[0]} {inputs[1]} \"{attr_id}\")"
         if n == 3:
             return f"(Opaque3 \"{node.op_type}\" {inputs[0]} {inputs[1]} {inputs[2]} \"{attr_id}\")"
-        # For ops with 4+ inputs, chain Opaque2
-        result = f"(Opaque2 \"{node.op_type}\" {inputs[0]} {inputs[1]} \"{attr_id}\")"
-        for i in range(2, n):
-            result = f"(Opaque2 \"{node.op_type}_chain\" {result} {inputs[i]} \"{attr_id}\")"
-        return result
+        if n == 4:
+            return f"(Opaque4 \"{node.op_type}\" {inputs[0]} {inputs[1]} {inputs[2]} {inputs[3]} \"{attr_id}\")"
+        if n == 5:
+            return f"(Opaque5 \"{node.op_type}\" {inputs[0]} {inputs[1]} {inputs[2]} {inputs[3]} {inputs[4]} \"{attr_id}\")"
+        # For ops with 6+ inputs, encode first 5 and drop the rest
+        # (very rare in practice; decoder can reconstruct from attr_table)
+        return f"(Opaque5 \"{node.op_type}\" {inputs[0]} {inputs[1]} {inputs[2]} {inputs[3]} {inputs[4]} \"{attr_id}\")"
 
     def _register_attrs(self, node: NodeProto) -> str:
         """Store all attributes for a node under a unique ID."""

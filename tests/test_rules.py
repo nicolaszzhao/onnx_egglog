@@ -37,7 +37,12 @@ def test_conv_bn_fusion():
 
 
 def test_matmul_add_to_gemm():
-    """MatMul + Add → Gemm."""
+    """MatMul + Add → Gemm is DISABLED in egglog (needs shape info).
+
+    The fusion is handled by the standard optimizer's shape-aware pass
+    ``fuse_matmul_add_bias_into_gemm`` instead.  Verify that the egglog
+    rule does NOT fire.
+    """
     facts = """
     (let $x (Input "x"))
     (let $w (Weight "w"))
@@ -46,9 +51,9 @@ def test_matmul_add_to_gemm():
     (let $out (Add $mm $b))
     """
     result = _run_egglog(facts, "$out")
-    assert "Gemm" in result
-    assert "MatMul" not in result
-    assert "Add" not in result
+    # MatMul+Add should remain as-is (no Gemm fusion)
+    assert "MatMul" in result
+    assert "Add" in result
 
 
 def test_identity_elimination():
@@ -113,7 +118,11 @@ def test_log_softmax_fusion():
 
 
 def test_transpose_into_gemm():
-    """Gemm(Transpose(a, [1,0]), b, c, 0, ...) → Gemm(a, b, c, 1, ...)."""
+    """Transpose folding into Gemm is DISABLED in egglog (needs shape info).
+
+    Handled by the standard optimizer's ``fuse_transpose_into_gemm`` pass.
+    Verify that the rule does NOT fire: Gemm with transposed input remains.
+    """
     facts = """
     (let $a (Input "a"))
     (let $b (Weight "b"))
@@ -122,10 +131,9 @@ def test_transpose_into_gemm():
     (let $out (Gemm $ta $b $c 0 0 1.0 1.0))
     """
     result = _run_egglog(facts, "$out")
-    assert "Transpose" not in result
+    # Gemm should remain with Transpose as input (rule disabled)
+    assert "Transpose" in result
     assert "Gemm" in result
-    # transA should be 1
-    assert " 1 0 1" in result or " 1 0 1.0" in result
 
 
 def test_add_bias_into_conv():

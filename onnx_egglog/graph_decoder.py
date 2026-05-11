@@ -1,8 +1,16 @@
 """Egglog extraction output → ONNX graph decoder.
 
-Converts an extracted S-expression (from egglog's extractor) back into a
-valid ONNX GraphProto.  Handles:
+Converts an extracted term (from egglog's extractor) back into a valid ONNX
+GraphProto.  Supports two input modes:
 
+ 1. **S-expression strings** (for testing): ``decode({"out": "(Relu ...)"})``
+ 2. **Termdag references** (for production): ``decode_termdags({"out": (td, tid)})``
+
+Mode 2 traverses the egglog termdag as a DAG (not a tree), which avoids the
+exponential blowup that ``termdag.to_string()`` causes on models with shared
+subexpressions (skip connections, multi-head detection, etc.).
+
+Also handles:
  - Materialisation of fused operators (FusedConvBN → single Conv with
    recomputed weights).
  - Attribute reconstruction from encoded parameters.
@@ -36,7 +44,7 @@ from .sexpr_parser import SExprNode, SExprAtom, parse_sexpr
 
 @dataclass
 class GraphDecoder:
-    """Decode egglog extraction S-expression(s) into an ONNX graph."""
+    """Decode egglog extraction result(s) into an ONNX graph."""
 
     # Original model for weight data and metadata
     original_model: ModelProto
@@ -50,8 +58,12 @@ class GraphDecoder:
     _value_counter: int = 0
     _decoded_cache: dict[int, str] = field(default_factory=dict)
 
+    # =====================================================================
+    # Public entry points
+    # =====================================================================
+
     def decode(self, extracted_sexprs: dict[str, str]) -> ModelProto:
-        """Build an optimised ONNX model from extracted S-expressions.
+        """Build an optimised ONNX model from extracted S-expression strings.
 
         Args:
             extracted_sexprs: mapping from output-name → S-expression string.
@@ -59,23 +71,151 @@ class GraphDecoder:
         Returns:
             New ONNX ModelProto with the optimised graph.
         """
-        self._nodes = []
-        self._new_initializers = []
-        self._value_counter = 0
-        self._decoded_cache = {}
+        self._reset()
 
-        output_map: dict[str, str] = {}  # original output name → decoded value name
-
+        output_map: dict[str, str] = {}
         for orig_name, sexpr_str in extracted_sexprs.items():
             tree = parse_sexpr(sexpr_str)
             val_name = self._decode_node(tree)
             output_map[orig_name] = val_name
 
-        # Build new graph
+        return self._build_model(output_map)
+
+    def decode_sexprs(
+        self, extracted: dict[str, "SExprAtom"]
+    ) -> ModelProto:
+        """Build an optimised ONNX model from pre-built SExprNode trees.
+
+        This is the primary production entry point.  The trees are built
+        by ``EGraphExtractor`` from a serialised e-graph, with shared
+        object references preserving DAG structure.
+
+        Args:
+            extracted: mapping from output-name → SExprNode (or primitive).
+
+        Returns:
+            New ONNX ModelProto with the optimised graph.
+        """
+        import sys
+        # Deep models (e.g. BERT-Large with 24 transformer layers) can
+        # exceed Python's default recursion limit of 1000.  The decoder's
+        # recursive traversal is O(depth) with DAG caching, so 10000 is
+        # more than sufficient for any practical ONNX model.
+        old_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(max(old_limit, 10000))
+
+        self._reset()
+        try:
+            output_map: dict[str, str] = {}
+            for orig_name, tree in extracted.items():
+                val_name = self._decode_node(tree)
+                output_map[orig_name] = val_name
+            return self._build_model(output_map)
+        finally:
+            sys.setrecursionlimit(old_limit)
+
+    def decode_termdags(
+        self, extracted: dict[str, tuple[Any, int]]
+    ) -> ModelProto:
+        """Build an optimised ONNX model from egglog termdag references.
+
+        Converts each termdag to an ``SExprNode`` tree (with DAG-preserving
+        caching by node ID) and then decodes via the standard S-expression
+        path.  This avoids the exponential blowup of ``termdag.to_string()``
+        while reusing all existing ``_dec_*`` methods and ``_intlist_to_list``.
+
+        Args:
+            extracted: mapping from output-name → (termdag, term_id).
+
+        Returns:
+            New ONNX ModelProto with the optimised graph.
+        """
+        self._reset()
+
+        output_map: dict[str, str] = {}
+        for orig_name, (termdag, term_id) in extracted.items():
+            tree = self._termdag_to_sexpr(termdag, term_id, {})
+            val_name = self._decode_node(tree)
+            output_map[orig_name] = val_name
+
+        return self._build_model(output_map)
+
+    # =====================================================================
+    # Termdag → SExprNode conversion (DAG traversal with caching)
+    # =====================================================================
+
+    def _termdag_to_sexpr(
+        self, td: Any, node_id: int, cache: dict[int, SExprAtom]
+    ) -> SExprAtom:
+        """Convert a termdag node to an SExprNode tree, caching by node_id.
+
+        Shared DAG nodes map to the *same* ``SExprNode`` object, so
+        ``_decode_node`` (which caches on ``id(tree)``) will automatically
+        preserve sharing and avoid redundant work.
+
+        egglog wraps literal values as ``String(...)``, ``Int(...)``,
+        ``Float(...)`` with a ``.value`` attribute — we unwrap them here.
+        """
+        if node_id in cache:
+            return cache[node_id]
+
+        node = td.get(node_id)
+        node_type = type(node).__name__
+
+        if node_type == "TermLit":
+            val = node.value
+            if hasattr(val, "value"):
+                val = val.value  # String→str, Int→int, Float→float
+            cache[node_id] = val
+            return val
+
+        if node_type == "TermApp":
+            children = [
+                self._termdag_to_sexpr(td, arg_id, cache)
+                for arg_id in node.args
+            ]
+            result = SExprNode(head=node.name, children=children)
+            cache[node_id] = result
+            return result
+
+        raise ValueError(f"Unknown termdag node type: {node_type}")
+
+    # =====================================================================
+    # Internal helpers
+    # =====================================================================
+
+    def _reset(self) -> None:
+        """Reset decoder state for a new decoding session."""
+        self._nodes = []
+        self._new_initializers = []
+        self._value_counter = 0
+        self._decoded_cache = {}
+
+    def _build_model(self, output_map: dict[str, str]) -> ModelProto:
+        """Build the ONNX ModelProto from decoded nodes and output mapping."""
         orig_graph = self.original_model.graph
-        init_map = {t.name: t for t in orig_graph.initializer}
 
         # Merge original initializers + new fused ones
+        all_inits = list(orig_graph.initializer) + self._new_initializers
+
+        # Materialise any dangling inputs: if a node input references a value
+        # not produced by any other node or initializer, check if it comes from
+        # a Constant node in the original model and create an initializer.
+        init_names = {i.name for i in all_inits}
+        graph_input_names = {i.name for i in orig_graph.input}
+        produced = init_names | graph_input_names
+        for n in self._nodes:
+            for o in n.output:
+                produced.add(o)
+
+        for n in self._nodes:
+            for inp in n.input:
+                if inp and inp not in produced:
+                    self._materialize_constant(inp)
+                    if inp in {i.name for i in self._new_initializers}:
+                        produced.add(inp)
+
+        # Re-merge after potential new materializations
         all_inits = list(orig_graph.initializer) + self._new_initializers
 
         # Build outputs (keep original output ValueInfoProto, update names)
@@ -107,8 +247,24 @@ class GraphDecoder:
 
         return new_model
 
+    def _materialize_constant(self, name: str) -> None:
+        """If *name* is produced by a Constant node in the original model,
+        add its tensor value as a new initializer."""
+        # Avoid duplicates
+        if any(i.name == name for i in self._new_initializers):
+            return
+        for node in self.original_model.graph.node:
+            if node.op_type == "Constant" and node.output[0] == name:
+                for attr in node.attribute:
+                    if attr.name == "value":
+                        tensor = TensorProto()
+                        tensor.CopyFrom(attr.t)
+                        tensor.name = name
+                        self._new_initializers.append(tensor)
+                        return
+
     # ------------------------------------------------------------------
-    # Recursive decode
+    # Recursive decode (S-expression mode)
     # ------------------------------------------------------------------
 
     def _decode_node(self, tree: SExprAtom) -> str:
@@ -159,7 +315,25 @@ class GraphDecoder:
         return ""
 
     def _dec_Constant(self, tree: SExprNode) -> str:
-        return tree.children[0]
+        """Decode a Constant node.
+
+        Looks up the tensor value from the original model's Constant nodes
+        and materialises it as a new initializer in the output model, since
+        the original Constant node is not carried over automatically.
+        """
+        name = tree.children[0]
+        # Find the Constant node in the original model and extract its tensor
+        for node in self.original_model.graph.node:
+            if node.op_type == "Constant" and node.output[0] == name:
+                for attr in node.attribute:
+                    if attr.name == "value":
+                        tensor = TensorProto()
+                        tensor.CopyFrom(attr.t)
+                        tensor.name = name
+                        self._new_initializers.append(tensor)
+                        return name
+        # Fallback: assume it's an initializer or graph input
+        return name
 
     def _dec_ShapeOf(self, tree: SExprNode) -> str:
         input_name = self._decode_node(tree.children[0])
@@ -460,37 +634,6 @@ class GraphDecoder:
         self._nodes.append(helper.make_node("Clip", inputs, [output_name]))
         return output_name
 
-    def _dec_Slice(self, tree: SExprNode) -> str:
-        input_val = self._decode_node(tree.children[0])
-        attr_id = tree.children[1]
-        attrs = self.attr_table.get(attr_id, {})
-        inputs_list = attrs.get("_inputs", [])
-        output_name = self._fresh_name("slice")
-        all_inputs = [input_val] + inputs_list[1:]  # Replace first input with decoded
-        self._nodes.append(helper.make_node("Slice", all_inputs, [output_name]))
-        return output_name
-
-    def _dec_Resize(self, tree: SExprNode) -> str:
-        input_val = self._decode_node(tree.children[0])
-        attr_id = tree.children[1]
-        attrs = self.attr_table.get(attr_id, {})
-        inputs_list = attrs.get("_inputs", [])
-        output_name = self._fresh_name("resize")
-        all_inputs = [input_val] + inputs_list[1:]
-        node = helper.make_node("Resize", all_inputs, [output_name])
-        # Reconstruct attributes
-        for k, v in attrs.items():
-            if k.startswith("_"):
-                continue
-            if isinstance(v, int):
-                node.attribute.append(helper.make_attribute(k, v))
-            elif isinstance(v, float):
-                node.attribute.append(helper.make_attribute(k, v))
-            elif isinstance(v, str):
-                node.attribute.append(helper.make_attribute(k, v))
-        self._nodes.append(node)
-        return output_name
-
     def _dec_Pad2d(self, tree: SExprNode) -> str:
         c = tree.children
         input_val = self._decode_node(c[0])
@@ -538,13 +681,80 @@ class GraphDecoder:
         attr_id = tree.children[4]
         return self._rebuild_opaque(op_type, [in1, in2, in3], attr_id)
 
+    def _dec_Opaque4(self, tree: SExprNode) -> str:
+        op_type = tree.children[0]
+        in1 = self._decode_node(tree.children[1])
+        in2 = self._decode_node(tree.children[2])
+        in3 = self._decode_node(tree.children[3])
+        in4 = self._decode_node(tree.children[4])
+        attr_id = tree.children[5]
+        return self._rebuild_opaque(op_type, [in1, in2, in3, in4], attr_id)
+
+    def _dec_Opaque5(self, tree: SExprNode) -> str:
+        op_type = tree.children[0]
+        in1 = self._decode_node(tree.children[1])
+        in2 = self._decode_node(tree.children[2])
+        in3 = self._decode_node(tree.children[3])
+        in4 = self._decode_node(tree.children[4])
+        in5 = self._decode_node(tree.children[5])
+        attr_id = tree.children[6]
+        return self._rebuild_opaque(op_type, [in1, in2, in3, in4, in5], attr_id)
+
     def _dec_OpaqueN(self, tree: SExprNode) -> str:
         op_type = tree.children[0]
         attr_id = tree.children[1]
         return self._rebuild_opaque(op_type, [], attr_id)
 
     def _rebuild_opaque(self, op_type: str, inputs: list[str], attr_id: str) -> str:
+        """Rebuild an opaque ONNX node from its type, inputs, and attribute table.
+
+        Handles multi-output nodes: if op_type matches ``{RealOp}_out{N}``
+        (e.g. ``Split_out1``), we find the previously created node whose
+        *first output* matches our input (the encoder encodes additional
+        outputs as depending on the main output), and add the Nth output.
+
+        Also reconstructs empty inputs that were filtered by the encoder
+        (e.g. Resize's ``roi=''``), using the ``_inputs`` field from the
+        attribute table to determine their original positions.
+        """
+        import re
+        m = re.match(r"^(.+)_out(\d+)$", op_type)
+        if m:
+            real_op = m.group(1)
+            out_idx = int(m.group(2))
+            # The input to this _outN node is the FIRST OUTPUT of the
+            # parent node (see encoder: additional outputs depend on main_var)
+            parent_output = inputs[0] if inputs else None
+            if parent_output:
+                for node in reversed(self._nodes):
+                    if node.op_type == real_op and node.output[0] == parent_output:
+                        output_name = self._fresh_name(real_op.lower())
+                        while len(node.output) <= out_idx:
+                            node.output.append(self._fresh_name(real_op.lower() + "_pad"))
+                        node.output[out_idx] = output_name
+                        return output_name
+
         attrs = self.attr_table.get(attr_id, {})
+
+        # Reconstruct original input positions including empty inputs.
+        # The encoder filters empty names, so we use _inputs from the
+        # attr_table to put the decoded inputs back in their right positions.
+        orig_inputs = attrs.get("_inputs", [])
+        if orig_inputs and len(inputs) < len(orig_inputs):
+            # Some inputs were empty and filtered by the encoder.
+            # Re-insert decoded inputs at the positions of non-empty originals.
+            full_inputs = []
+            decoded_idx = 0
+            for orig_inp in orig_inputs:
+                if orig_inp == "":
+                    full_inputs.append("")
+                elif decoded_idx < len(inputs):
+                    full_inputs.append(inputs[decoded_idx])
+                    decoded_idx += 1
+                else:
+                    full_inputs.append(orig_inp)
+            inputs = full_inputs
+
         output_name = self._fresh_name(op_type.lower())
         node = helper.make_node(op_type, inputs, [output_name])
         for k, v in attrs.items():

@@ -6,32 +6,58 @@ Usage::
     optimized_model = optimize(model)
 
 Pipeline:
-    1. Encode ONNX graph → egglog program string (full attribute encoding)
-    2. Load ``rules.egg`` (datatypes + rewrite rules + cost model)
-    3. Combine rules + graph facts + ``(run N)`` + ``(extract ...)``
-    4. Execute via ``egglog.bindings.EGraph`` (Rust FFI)
-    5. Parse extraction output (S-expressions)
-    6. Post-extraction CSE (restore DAG sharing)
-    7. Decode egglog output → ONNX ModelProto (with weight fusion arithmetic)
+    Stage 1: Standard onnx-optimizer (safe elimination + shape-aware fusion)
+    Stage 2: Egglog equality saturation
+        1. Encode ONNX graph → egglog program string (full attribute encoding)
+        2. Load ``rules.egg`` (datatypes + rewrite rules + cost model)
+        3. Combine rules + graph facts + ``(run N)``
+        4. Execute via ``egglog.bindings.EGraph`` (Rust FFI)
+        5. Serialize e-graph → JSON → Python-based cost extraction
+        6. Decode SExprNode trees → ONNX ModelProto
+        7. Post-extraction CSE (restore DAG sharing)
+        8. Weight fusion arithmetic (done in decoder for fused ops)
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import onnx
 from onnx import ModelProto
 
 from .graph_encoder import GraphEncoder, EncoderResult
 from .graph_decoder import GraphDecoder
+from .egraph_extractor import EGraphExtractor
 from .cse import eliminate_common_subexpressions
 
 logger = logging.getLogger(__name__)
 
 # Path to the self-contained rules file
 _RULES_PATH = Path(__file__).parent / "rules.egg"
+
+# Standard onnx-optimizer passes run as Phase 1.
+# These are safe structural passes (no graph-level rewriting) plus
+# shape-aware fusion passes that require rank information (like Gemm).
+_STD_PASSES = [
+    # --- Elimination passes ---
+    "eliminate_identity",
+    "eliminate_deadend",
+    "eliminate_nop_dropout",
+    "eliminate_nop_flatten",
+    "eliminate_nop_monotone_argmax",
+    "eliminate_nop_pad",
+    "eliminate_nop_transpose",
+    "eliminate_unused_initializer",
+    "extract_constant_to_initializer",
+    "fuse_consecutive_squeezes",
+    "fuse_consecutive_transposes",
+    # --- Shape-aware fusions (need rank info not available in egglog) ---
+    "fuse_matmul_add_bias_into_gemm",
+    "fuse_transpose_into_gemm",
+]
 
 
 class EgglogOptimizer:
@@ -58,7 +84,10 @@ class EgglogOptimizer:
         return self._rules_text
 
     def optimize(self, model: ModelProto) -> ModelProto:
-        """Run equality saturation on the model and return the optimised version.
+        """Run the full optimization pipeline and return the optimised model.
+
+        Stage 1: Standard onnx-optimizer (safe passes + shape-aware Gemm fusion)
+        Stage 2: Egglog equality saturation (structural fusion, no shape info)
 
         Args:
             model: Input ONNX model (not modified).
@@ -66,6 +95,17 @@ class EgglogOptimizer:
         Returns:
             New ONNX ModelProto with the cost-optimal graph.
         """
+        import onnxoptimizer
+
+        # --- Stage 1: Standard onnx-optimizer ---
+        model = onnxoptimizer.optimize(model, _STD_PASSES)
+        logger.info(
+            "Stage 1 (std optimizer): %d nodes after %d passes",
+            len(model.graph.node),
+            len(_STD_PASSES),
+        )
+
+        # --- Stage 2: Egglog equality saturation ---
         # Lazy import so egglog loading doesn't slow module import
         import egglog.bindings as eb
 
@@ -78,29 +118,45 @@ class EgglogOptimizer:
             enc.program.count("\n") + 1,
         )
 
-        # 2. Build complete egglog program: rules + graph facts + run + extract
+        # 2. Build egglog program: rules + graph facts + run (no extract)
         program = self._build_program(enc)
         logger.debug("Full egglog program:\n%s", program)
 
-        # 3. Run egglog
+        # 3. Run egglog (saturation only)
         eg = eb.EGraph()
         cmds = eg.parse_program(program)
-        outputs = eg.run_program(*cmds)
+        eg.run_program(*cmds)
 
-        # 4. Collect extraction results
-        extracted = self._collect_extractions(outputs, enc)
-        logger.info("Extracted %d graph outputs", len(extracted))
+        # 4. Serialize e-graph and extract via Python (fast path)
+        serialized = eg.serialize([])
+        data = json.loads(serialized.to_json())
+        extractor = EGraphExtractor(data)
 
-        if not extracted:
+        # Map output ONNX names to their egglog variable names
+        output_var_to_name: dict[str, str] = {}
+        for onnx_name, egglog_var in enc.value_map.items():
+            if egglog_var in set(enc.output_vars):
+                output_var_to_name[egglog_var] = onnx_name
+
+        extracted_trees = extractor.extract(enc.output_vars)
+        logger.info("Extracted %d graph outputs via serialized e-graph",
+                     len(extracted_trees))
+
+        if not extracted_trees:
             logger.warning("No extraction results — returning original model")
             return model
 
-        # 5. Decode
+        # 5. Decode SExprNode trees directly (no termdag needed)
+        # Remap from egglog var names to ONNX output names
+        named_trees = {
+            output_var_to_name.get(var, var): tree
+            for var, tree in extracted_trees.items()
+        }
         decoder = GraphDecoder(
             original_model=model,
             attr_table=enc.attr_table,
         )
-        optimized = decoder.decode(extracted)
+        optimized = decoder.decode_sexprs(named_trees)
 
         # 6. Post-extraction CSE
         optimized = eliminate_common_subexpressions(optimized)
@@ -123,7 +179,12 @@ class EgglogOptimizer:
     # ------------------------------------------------------------------
 
     def _build_program(self, enc: EncoderResult) -> str:
-        """Assemble the complete egglog program."""
+        """Assemble the egglog program: rules + facts + run (no extract).
+
+        Extraction is handled by Python-based serialized e-graph extraction
+        instead of egglog's ``(extract ...)`` command, which is prohibitively
+        slow on large graphs.
+        """
         parts = [
             self.rules_text,
             "",
@@ -132,43 +193,5 @@ class EgglogOptimizer:
             "",
             f";; --- Run equality saturation ---",
             f"(run {self.max_iterations})",
-            "",
-            ";; --- Extract optimal graph for each output ---",
         ]
-        for var in enc.output_vars:
-            parts.append(f"(extract {var})")
-
         return "\n".join(parts)
-
-    @staticmethod
-    def _collect_extractions(
-        outputs: list, enc: EncoderResult
-    ) -> dict[str, str]:
-        """Map graph output names to their extracted S-expression strings."""
-        # Build reverse map: egglog var → original ONNX output name
-        var_to_name = {}
-        for out_info in enc.output_vars:
-            for onnx_name, egglog_var in enc.value_map.items():
-                if egglog_var == out_info:
-                    var_to_name[out_info] = onnx_name
-                    break
-
-        result: dict[str, str] = {}
-        extract_idx = 0
-
-        for o in outputs:
-            if type(o).__name__ == "ExtractBest":
-                if extract_idx < len(enc.output_vars):
-                    var = enc.output_vars[extract_idx]
-                    onnx_name = var_to_name.get(var, var)
-                    sexpr_str = o.termdag.to_string(o.term)
-                    result[onnx_name] = sexpr_str
-                    logger.info(
-                        "  Output %s (cost=%d): %s",
-                        onnx_name,
-                        o.cost,
-                        sexpr_str[:120] + ("..." if len(sexpr_str) > 120 else ""),
-                    )
-                extract_idx += 1
-
-        return result

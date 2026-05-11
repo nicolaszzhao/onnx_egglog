@@ -15,6 +15,7 @@ onnxruntime = ">=1.18"
 egglog = ">=13.0"
 onnx = ">=1.16"
 onnxoptimizer = ">=0.3"
+ultralytics = ">=8.3"
 
 [tasks]
 test = "PYTHONPATH=. pytest tests/ -v"
