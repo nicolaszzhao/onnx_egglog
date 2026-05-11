@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+.pixi/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Benchmark artifacts
+benchmark/results/*.json
+benchmark/models/
+
+# ONNX models (large files)
+*.onnx
+!tests/fixtures/*.onnx
+
+# Pixi lock (platform-specific)
+pixi.lock

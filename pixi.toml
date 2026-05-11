@@ -1,0 +1,22 @@
+[workspace]
+name = "onnx-egglog"
+description = "ONNX graph optimization via egglog equality saturation"
+version = "0.1.0"
+channels = ["conda-forge"]
+platforms = ["osx-arm64"]
+
+[dependencies]
+python = "3.12.*"
+numpy = ">=1.26"
+pytest = ">=8.0"
+onnxruntime = ">=1.18"
+
+[pypi-dependencies]
+egglog = ">=13.0"
+onnx = ">=1.16"
+onnxoptimizer = ">=0.3"
+
+[tasks]
+test = "pytest tests/ -v"
+benchmark = "python benchmark/bench_runner.py"
+download-models = "python benchmark/download_models.py"
