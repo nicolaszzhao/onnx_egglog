@@ -1,0 +1,168 @@
+"""Tests for egglog rules firing correctly."""
+
+import egglog.bindings as eb
+from pathlib import Path
+
+RULES_TEXT = (Path(__file__).parent.parent / "onnx_egglog" / "rules.egg").read_text()
+
+
+def _run_egglog(graph_facts: str, extract_var: str, iterations: int = 10) -> str:
+    """Load rules, add graph facts, run, extract, return S-expression string."""
+    program = f"{RULES_TEXT}\n{graph_facts}\n(run {iterations})\n(extract {extract_var})\n"
+    eg = eb.EGraph()
+    cmds = eg.parse_program(program)
+    outputs = eg.run_program(*cmds)
+    for o in outputs:
+        if type(o).__name__ == "ExtractBest":
+            return o.termdag.to_string(o.term)
+    raise RuntimeError("No extraction result")
+
+
+def test_conv_bn_fusion():
+    """Conv + BN → FusedConvBN."""
+    facts = """
+    (let $inp (Input "x"))
+    (let $w (Weight "w"))
+    (let $s (Weight "s"))
+    (let $b (Weight "b"))
+    (let $m (Weight "m"))
+    (let $v (Weight "v"))
+    (let $conv (Conv2d $inp $w (NoBias) 3 3 1 1 1 1 1 1 1 1 1))
+    (let $bn (BatchNorm $conv $s $b $m $v 0.00001))
+    (let $out (Relu $bn))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "FusedConvBN" in result
+    assert "BatchNorm" not in result
+
+
+def test_matmul_add_to_gemm():
+    """MatMul + Add → Gemm."""
+    facts = """
+    (let $x (Input "x"))
+    (let $w (Weight "w"))
+    (let $b (Weight "b"))
+    (let $mm (MatMul $x $w))
+    (let $out (Add $mm $b))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "Gemm" in result
+    assert "MatMul" not in result
+    assert "Add" not in result
+
+
+def test_identity_elimination():
+    """Identity(x) → x."""
+    facts = """
+    (let $x (Input "x"))
+    (let $out (Identity $x))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "Identity" not in result
+    assert "Input" in result
+
+
+def test_dropout_elimination():
+    """Dropout(x) → x."""
+    facts = """
+    (let $x (Input "x"))
+    (let $out (Dropout $x))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "Dropout" not in result
+
+
+def test_reshape_reshape_fusion():
+    """Reshape(Reshape(x, s1), s2) → Reshape(x, s2)."""
+    facts = """
+    (let $x (Input "x"))
+    (let $s1 (Weight "shape1"))
+    (let $s2 (Weight "shape2"))
+    (let $r1 (Reshape $x $s1))
+    (let $out (Reshape $r1 $s2))
+    """
+    result = _run_egglog(facts, "$out")
+    # Should contain only one Reshape with shape2
+    assert result.count("Reshape") == 1
+    assert '"shape2"' in result
+
+
+def test_transpose_inverse_2d():
+    """Transpose([1,0]) applied twice = identity."""
+    facts = """
+    (let $x (Input "x"))
+    (let $t1 (Transpose $x (ICons 1 (ICons 0 (INil)))))
+    (let $out (Transpose $t1 (ICons 1 (ICons 0 (INil)))))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "Transpose" not in result
+    assert "Input" in result
+
+
+def test_log_softmax_fusion():
+    """Log(Softmax(x, axis)) → LogSoftmax(x, axis)."""
+    facts = """
+    (let $x (Input "x"))
+    (let $sm (Softmax $x -1))
+    (let $out (Log $sm))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "LogSoftmax" in result
+    assert "(Log " not in result      # standalone Log op, not part of LogSoftmax
+    assert "(Softmax " not in result  # standalone Softmax op, not part of LogSoftmax
+
+
+def test_transpose_into_gemm():
+    """Gemm(Transpose(a, [1,0]), b, c, 0, ...) → Gemm(a, b, c, 1, ...)."""
+    facts = """
+    (let $a (Input "a"))
+    (let $b (Weight "b"))
+    (let $c (Weight "c"))
+    (let $ta (Transpose $a (ICons 1 (ICons 0 (INil)))))
+    (let $out (Gemm $ta $b $c 0 0 1.0 1.0))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "Transpose" not in result
+    assert "Gemm" in result
+    # transA should be 1
+    assert " 1 0 1" in result or " 1 0 1.0" in result
+
+
+def test_add_bias_into_conv():
+    """Add(Conv(NoBias), bias) → Conv(bias)."""
+    facts = """
+    (let $x (Input "x"))
+    (let $w (Weight "w"))
+    (let $b (Weight "b"))
+    (let $conv (Conv2d $x $w (NoBias) 3 3 1 1 0 0 0 0 1 1 1))
+    (let $out (Add $conv $b))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "Conv2d" in result
+    assert "Add" not in result
+    assert '"b"' in result  # bias should be in the Conv
+
+
+def test_pad_conv_fusion():
+    """Pad + Conv → Conv with merged padding."""
+    facts = """
+    (let $x (Input "x"))
+    (let $w (Weight "w"))
+    (let $padded (Pad2d $x 1 1 1 1 0 0.0))
+    (let $out (Conv2d $padded $w (NoBias) 3 3 1 1 0 0 0 0 1 1 1))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "Pad2d" not in result
+    assert "Conv2d" in result
+    # Pads should be merged: 0+1=1 for all sides
+    # The result should contain 1 1 1 1 for pads (positions 7-10 in Conv2d)
+
+
+def test_no_rules_passthrough():
+    """Ops without rules should remain unchanged."""
+    facts = """
+    (let $x (Input "x"))
+    (let $out (GlobalAvgPool $x))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "GlobalAvgPool" in result

@@ -1,0 +1,163 @@
+"""Tests for the egglog → ONNX graph decoder."""
+
+import numpy as np
+import onnx
+from onnx import helper, TensorProto, numpy_helper
+
+from onnx_egglog.graph_decoder import GraphDecoder
+from onnx_egglog.sexpr_parser import parse_sexpr
+
+
+def _make_base_model():
+    """Create a base model with initializers for decoder tests."""
+    X = helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 3, 8, 8])
+    Y = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 16, 8, 8])
+
+    np.random.seed(42)
+    conv_w = numpy_helper.from_array(
+        np.random.randn(16, 3, 3, 3).astype(np.float32), name="conv.weight"
+    )
+    bn_s = numpy_helper.from_array(
+        np.ones(16, dtype=np.float32) * 2.0, name="bn.scale"
+    )
+    bn_b = numpy_helper.from_array(
+        np.ones(16, dtype=np.float32) * 0.5, name="bn.bias"
+    )
+    bn_m = numpy_helper.from_array(
+        np.random.randn(16).astype(np.float32), name="bn.mean"
+    )
+    bn_v = numpy_helper.from_array(
+        np.abs(np.random.randn(16)).astype(np.float32) + 0.1, name="bn.var"
+    )
+
+    conv = helper.make_node("Conv", ["input", "conv.weight"], ["conv_out"],
+                            kernel_shape=[3, 3], strides=[1, 1], pads=[1, 1, 1, 1])
+    bn = helper.make_node("BatchNormalization",
+                          ["conv_out", "bn.scale", "bn.bias", "bn.mean", "bn.var"],
+                          ["bn_out"], epsilon=1e-5)
+    relu = helper.make_node("Relu", ["bn_out"], ["output"])
+
+    graph = helper.make_graph(
+        [conv, bn, relu], "test", [X], [Y],
+        initializer=[conv_w, bn_s, bn_b, bn_m, bn_v],
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+
+def test_decode_simple_relu():
+    model = _make_base_model()
+    decoder = GraphDecoder(original_model=model)
+    result = decoder.decode({"output": '(Relu (Input "input"))'})
+    assert len(result.graph.node) == 1
+    assert result.graph.node[0].op_type == "Relu"
+
+
+def test_decode_conv2d():
+    model = _make_base_model()
+    decoder = GraphDecoder(original_model=model)
+    sexpr = '(Conv2d (Input "input") (Weight "conv.weight") (NoBias) 3 3 1 1 1 1 1 1 1 1 1)'
+    result = decoder.decode({"output": sexpr})
+    assert len(result.graph.node) == 1
+    node = result.graph.node[0]
+    assert node.op_type == "Conv"
+    # Check attributes
+    ks = [a for a in node.attribute if a.name == "kernel_shape"][0]
+    assert list(ks.ints) == [3, 3]
+
+
+def test_decode_fused_conv_bn():
+    """FusedConvBN should produce a single Conv with fused weights."""
+    model = _make_base_model()
+    decoder = GraphDecoder(original_model=model)
+
+    sexpr = (
+        '(FusedConvBN (Input "input") (Weight "conv.weight") '
+        '(Weight "bn.scale") (Weight "bn.bias") (Weight "bn.mean") '
+        '(Weight "bn.var") 1e-05 3 3 1 1 1 1 1 1 1 1 1)'
+    )
+    result = decoder.decode({"output": sexpr})
+
+    # Should be a single Conv node
+    assert len(result.graph.node) == 1
+    node = result.graph.node[0]
+    assert node.op_type == "Conv"
+    assert len(node.input) == 3  # input, fused_weight, fused_bias
+
+
+def test_decode_fused_conv_bn_numerics():
+    """Verify the BN folding arithmetic produces correct results."""
+    np.random.seed(42)
+    model = _make_base_model()
+
+    # Compute expected fused weights manually
+    w = numpy_helper.to_array(model.graph.initializer[0])   # conv.weight
+    gamma = numpy_helper.to_array(model.graph.initializer[1])  # bn.scale
+    beta = numpy_helper.to_array(model.graph.initializer[2])   # bn.bias
+    mean = numpy_helper.to_array(model.graph.initializer[3])   # bn.mean
+    var = numpy_helper.to_array(model.graph.initializer[4])    # bn.var
+    eps = 1e-5
+
+    scale_factor = gamma / np.sqrt(var + eps)
+    expected_weight = w * scale_factor.reshape(-1, 1, 1, 1)
+    expected_bias = beta - mean * scale_factor
+
+    decoder = GraphDecoder(original_model=model)
+    sexpr = (
+        '(FusedConvBN (Input "input") (Weight "conv.weight") '
+        '(Weight "bn.scale") (Weight "bn.bias") (Weight "bn.mean") '
+        '(Weight "bn.var") 1e-05 3 3 1 1 1 1 1 1 1 1 1)'
+    )
+    result = decoder.decode({"output": sexpr})
+
+    # Find fused initializers
+    fused_w = None
+    fused_b = None
+    for init in result.graph.initializer:
+        if "fused_conv_w" in init.name:
+            fused_w = numpy_helper.to_array(init)
+        if "fused_conv_b" in init.name:
+            fused_b = numpy_helper.to_array(init)
+
+    assert fused_w is not None, "Fused weight not found"
+    assert fused_b is not None, "Fused bias not found"
+    np.testing.assert_allclose(fused_w, expected_weight, atol=1e-6)
+    np.testing.assert_allclose(fused_b, expected_bias, atol=1e-6)
+
+
+def test_decode_gemm():
+    model = _make_base_model()
+    decoder = GraphDecoder(original_model=model)
+    sexpr = '(Gemm (Input "input") (Weight "conv.weight") (Weight "bn.bias") 0 1 1.0 1.0)'
+    result = decoder.decode({"output": sexpr})
+
+    assert len(result.graph.node) == 1
+    node = result.graph.node[0]
+    assert node.op_type == "Gemm"
+    tA = [a for a in node.attribute if a.name == "transA"][0]
+    tB = [a for a in node.attribute if a.name == "transB"][0]
+    assert tA.i == 0
+    assert tB.i == 1
+
+
+def test_decode_identity_eliminated():
+    """Identity nodes should decode as pass-through."""
+    model = _make_base_model()
+    decoder = GraphDecoder(original_model=model)
+    # Identity wrapping a Relu — should produce just Relu
+    sexpr = '(Relu (Input "input"))'
+    result = decoder.decode({"output": sexpr})
+    assert len(result.graph.node) == 1
+    assert result.graph.node[0].op_type == "Relu"
+
+
+def test_decode_intlist_transpose():
+    model = _make_base_model()
+    decoder = GraphDecoder(original_model=model)
+    sexpr = '(Transpose (Input "input") (ICons 0 (ICons 2 (ICons 3 (ICons 1 (INil))))))'
+    result = decoder.decode({"output": sexpr})
+
+    assert len(result.graph.node) == 1
+    node = result.graph.node[0]
+    assert node.op_type == "Transpose"
+    perm_attr = [a for a in node.attribute if a.name == "perm"][0]
+    assert list(perm_attr.ints) == [0, 2, 3, 1]

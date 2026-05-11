@@ -17,6 +17,6 @@ onnx = ">=1.16"
 onnxoptimizer = ">=0.3"
 
 [tasks]
-test = "pytest tests/ -v"
+test = "PYTHONPATH=. pytest tests/ -v"
 benchmark = "python benchmark/bench_runner.py"
 download-models = "python benchmark/download_models.py"
