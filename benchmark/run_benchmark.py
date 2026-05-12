@@ -1,7 +1,7 @@
 """3-way benchmark harness for MLPerf Inference v6.0 small models.
 
 Compares three graph-level optimizer configs at multiple ORT optimization
-levels:
+levels and execution providers:
 
   Graph configs:
     1. Baseline:        Original model (no graph optimization)
@@ -13,10 +13,16 @@ levels:
     - ORT_ENABLE_BASIC: ORT basic optimizations (constant folding, etc.)
     - ORT_ENABLE_ALL:   ORT extended optimizations (operator fusion, etc.)
 
+  Execution providers:
+    - cpu:    CPUExecutionProvider only
+    - coreml: CoreMLExecutionProvider + CPU fallback (Apple Silicon GPU/ANE)
+
 Usage::
 
-    pixi run benchmark                 # all levels (default)
-    pixi run benchmark -- --level all  # specific level
+    pixi run benchmark                              # CPU, all levels
+    pixi run benchmark -- --provider coreml         # CoreML, all levels
+    pixi run benchmark -- --provider all             # CPU + CoreML
+    pixi run benchmark -- --level ORT_ENABLE_ALL --provider all
 """
 
 from __future__ import annotations
@@ -59,6 +65,12 @@ ORT_LEVELS: dict[str, ort.GraphOptimizationLevel] = {
     "ORT_ENABLE_ALL": ort.GraphOptimizationLevel.ORT_ENABLE_ALL,
 }
 
+# Execution providers
+PROVIDERS: dict[str, list[str]] = {
+    "cpu": ["CPUExecutionProvider"],
+    "coreml": ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+}
+
 
 # ---------------------------------------------------------------------------
 # Data classes
@@ -74,6 +86,7 @@ class ModelConfig:
 @dataclass
 class BenchmarkResult:
     model: str
+    provider: str  # "cpu" | "coreml"
     ort_level: str
     config: str  # "baseline" | "standard" | "egglog"
     node_count: int
@@ -156,11 +169,14 @@ def _measure_latency(
 def _make_session(
     model: onnx.ModelProto,
     level: ort.GraphOptimizationLevel,
+    providers: list[str] | None = None,
 ) -> ort.InferenceSession:
     """Create an ORT session from a model proto."""
+    if providers is None:
+        providers = ["CPUExecutionProvider"]
     return ort.InferenceSession(
         model.SerializeToString(),
-        providers=["CPUExecutionProvider"],
+        providers=providers,
         sess_options=_make_session_options(level),
     )
 
@@ -189,10 +205,20 @@ def benchmark_model(
     cfg: ModelConfig,
     ort_level_name: str,
     ort_level: ort.GraphOptimizationLevel,
-) -> list[BenchmarkResult]:
-    """Run the 3-way benchmark for a single model at one ORT level."""
+    provider_name: str = "cpu",
+    providers: list[str] | None = None,
+    cpu_baseline_out: list[np.ndarray] | None = None,
+) -> tuple[list[BenchmarkResult], list[np.ndarray]]:
+    """Run the 3-way benchmark for a single model at one ORT level.
+
+    Returns (results, cpu_baseline_outputs) so CPU baseline can be reused
+    as ground truth for non-CPU providers.
+    """
+    if providers is None:
+        providers = ["CPUExecutionProvider"]
+    prov_label = provider_name.upper()
     print(f"\n{'='*70}")
-    print(f"  {cfg.name}  |  {ort_level_name}")
+    print(f"  {cfg.name}  |  {ort_level_name}  |  {prov_label}")
     print(f"{'='*70}")
 
     original = onnx.load(str(cfg.path))
@@ -200,23 +226,29 @@ def benchmark_model(
     results: list[BenchmarkResult] = []
     n_nodes = len(original.graph.node)
 
+    # For non-CPU providers, use CPU ground truth for error computation
+    # This avoids conflating provider precision with optimization correctness
+    is_cpu = provider_name == "cpu"
+
     def _record(config: str, model_proto: onnx.ModelProto, opt_time: float,
-                baseline_out: list[np.ndarray] | None = None) -> list[np.ndarray]:
+                ref_out: list[np.ndarray] | None = None) -> list[np.ndarray]:
         nc = len(model_proto.graph.node)
-        sess = _make_session(model_proto, ort_level)
+        sess = _make_session(model_proto, ort_level, providers)
         outputs = sess.run(None, inputs)
         latencies = _measure_latency(sess, inputs)
 
-        err = 0.0 if baseline_out is None else _max_error(baseline_out, outputs)
+        err = 0.0 if ref_out is None else _max_error(ref_out, outputs)
         delta = f" ({n_nodes - nc:+d})" if config != "baseline" else ""
         print(f"        Nodes: {n_nodes} -> {nc}{delta}")
         print(f"        Opt time: {opt_time:.2f}s")
         print(f"        Latency: {np.mean(latencies):.2f} +/- {np.std(latencies):.2f} ms")
-        if config != "baseline":
-            print(f"        Max error: {err:.6e}")
+        if ref_out is not None:
+            err_label = "Max error vs CPU" if not is_cpu else "Max error"
+            print(f"        {err_label}: {err:.6e}")
 
         results.append(BenchmarkResult(
             model=cfg.name,
+            provider=provider_name,
             ort_level=ort_level_name,
             config=config,
             node_count=nc,
@@ -233,7 +265,18 @@ def benchmark_model(
 
     # --- 1. Baseline ---
     print(f"\n  [1/3] Baseline")
-    baseline_out = _record("baseline", original, 0.0)
+    if is_cpu:
+        baseline_out = _record("baseline", original, 0.0)
+        cpu_ref = baseline_out
+    else:
+        # For non-CPU: compute CPU ground truth if not provided
+        if cpu_baseline_out is None:
+            print("        (computing CPU ground truth for error reference)")
+            cpu_sess = _make_session(original, ort_level, ["CPUExecutionProvider"])
+            cpu_baseline_out = cpu_sess.run(None, inputs)
+        # Report baseline error vs CPU ground truth
+        baseline_out = _record("baseline", original, 0.0, cpu_baseline_out)
+        cpu_ref = cpu_baseline_out
 
     # --- 2. Standard ---
     print(f"\n  [2/3] Standard (onnx-optimizer)")
@@ -241,16 +284,16 @@ def benchmark_model(
     std_model, passes_used = _std_optimize(original)
     std_time = time.time() - t0
     print(f"        Passes: {passes_used}")
-    _record("standard", std_model, std_time, baseline_out)
+    _record("standard", std_model, std_time, cpu_ref)
 
     # --- 3. Egglog-enhanced ---
     print(f"\n  [3/3] Egglog-enhanced")
     t0 = time.time()
     egg_model = egglog_optimize(original, max_iterations=10)
     egg_time = time.time() - t0
-    _record("egglog", egg_model, egg_time, baseline_out)
+    _record("egglog", egg_model, egg_time, cpu_ref)
 
-    return results
+    return results, baseline_out
 
 
 # ---------------------------------------------------------------------------
@@ -259,63 +302,69 @@ def benchmark_model(
 
 def _print_summary(all_results: list[BenchmarkResult]) -> None:
     """Print a formatted summary table."""
-    print(f"\n{'='*100}")
+    print(f"\n{'='*110}")
     print(f"  BENCHMARK SUMMARY")
-    print(f"{'='*100}")
+    print(f"{'='*110}")
 
-    # Collect unique ORT levels and models in order
+    # Collect unique dimensions in order
+    prov_list = list(dict.fromkeys(r.provider for r in all_results))
     ort_levels = list(dict.fromkeys(r.ort_level for r in all_results))
     models = list(dict.fromkeys(r.model for r in all_results))
 
     header = (
-        f"{'ORT Level':<20} {'Model':<14} {'Config':<10} {'Nodes':>6} "
+        f"{'Provider':<9} {'ORT Level':<20} {'Model':<14} {'Config':<10} {'Nodes':>6} "
         f"{'OptTime':>8} {'Lat(ms)':>10} {'P50':>8} {'P95':>8} "
         f"{'MaxErr':>10} {'QPS':>8}"
     )
     print(f"\n{header}")
     print("-" * len(header))
 
-    for level in ort_levels:
-        for model in models:
-            subset = [r for r in all_results
-                      if r.ort_level == level and r.model == model]
-            for r in subset:
-                print(
-                    f"{r.ort_level:<20} {r.model:<14} {r.config:<10} "
-                    f"{r.node_count:>6} {r.opt_time_s:>7.2f}s "
-                    f"{r.latency_mean_ms:>7.2f}ms "
-                    f"{r.latency_p50_ms:>7.2f} {r.latency_p95_ms:>7.2f} "
-                    f"{r.max_error:>10.2e} {r.throughput_qps:>7.1f}"
-                )
-            print()
+    for prov in prov_list:
+        for level in ort_levels:
+            for model in models:
+                subset = [r for r in all_results
+                          if r.provider == prov and r.ort_level == level and r.model == model]
+                for r in subset:
+                    print(
+                        f"{r.provider:<9} {r.ort_level:<20} {r.model:<14} {r.config:<10} "
+                        f"{r.node_count:>6} {r.opt_time_s:>7.2f}s "
+                        f"{r.latency_mean_ms:>7.2f}ms "
+                        f"{r.latency_p50_ms:>7.2f} {r.latency_p95_ms:>7.2f} "
+                        f"{r.max_error:>10.2e} {r.throughput_qps:>7.1f}"
+                    )
+                print()
 
     # --- Speedup summary ---
-    print(f"\n{'='*100}")
+    print(f"\n{'='*110}")
     print(f"  SPEEDUP vs BASELINE  (positive = faster)")
-    print(f"{'='*100}")
-    header2 = f"{'ORT Level':<20} {'Model':<14} {'Std %':>8} {'Egglog %':>8} {'Std Nodes':>10} {'Egg Nodes':>10}"
+    print(f"{'='*110}")
+    header2 = (
+        f"{'Provider':<9} {'ORT Level':<20} {'Model':<14} "
+        f"{'Std %':>8} {'Egglog %':>8} {'Std Nodes':>10} {'Egg Nodes':>10}"
+    )
     print(f"\n{header2}")
     print("-" * len(header2))
 
-    for level in ort_levels:
-        for model in models:
-            subset = {r.config: r for r in all_results
-                      if r.ort_level == level and r.model == model}
-            if "baseline" not in subset:
-                continue
-            bl = subset["baseline"].latency_mean_ms
-            for cfg_name in ("standard", "egglog"):
-                if cfg_name not in subset:
+    for prov in prov_list:
+        for level in ort_levels:
+            for model in models:
+                subset = {r.config: r for r in all_results
+                          if r.provider == prov and r.ort_level == level and r.model == model}
+                if "baseline" not in subset:
                     continue
-            std_pct = (bl - subset["standard"].latency_mean_ms) / bl * 100
-            egg_pct = (bl - subset["egglog"].latency_mean_ms) / bl * 100
-            std_nd = f"{subset['standard'].node_count - subset['baseline'].node_count:+d}"
-            egg_nd = f"{subset['egglog'].node_count - subset['baseline'].node_count:+d}"
-            print(
-                f"{level:<20} {model:<14} {std_pct:>+7.1f}% {egg_pct:>+7.1f}% "
-                f"{std_nd:>10} {egg_nd:>10}"
-            )
-        print()
+                bl = subset["baseline"].latency_mean_ms
+                for cfg_name in ("standard", "egglog"):
+                    if cfg_name not in subset:
+                        continue
+                std_pct = (bl - subset["standard"].latency_mean_ms) / bl * 100
+                egg_pct = (bl - subset["egglog"].latency_mean_ms) / bl * 100
+                std_nd = f"{subset['standard'].node_count - subset['baseline'].node_count:+d}"
+                egg_nd = f"{subset['egglog'].node_count - subset['baseline'].node_count:+d}"
+                print(
+                    f"{prov:<9} {level:<20} {model:<14} {std_pct:>+7.1f}% {egg_pct:>+7.1f}% "
+                    f"{std_nd:>10} {egg_nd:>10}"
+                )
+            print()
 
 
 def _parse_args() -> argparse.Namespace:
@@ -326,6 +375,12 @@ def _parse_args() -> argparse.Namespace:
         default="all",
         help="ORT optimization level to benchmark (default: all)",
     )
+    parser.add_argument(
+        "--provider",
+        choices=list(PROVIDERS.keys()) + ["all"],
+        default="cpu",
+        help="Execution provider: cpu, coreml, or all (default: cpu)",
+    )
     return parser.parse_args()
 
 
@@ -333,10 +388,22 @@ def main() -> None:
     args = _parse_args()
 
     levels = ORT_LEVELS if args.level == "all" else {args.level: ORT_LEVELS[args.level]}
+    provs = PROVIDERS if args.provider == "all" else {args.provider: PROVIDERS[args.provider]}
 
+    # Check CoreML availability
+    available = ort.get_available_providers()
+    if "coreml" in provs and "CoreMLExecutionProvider" not in available:
+        print("WARNING: CoreMLExecutionProvider not available, skipping CoreML benchmarks")
+        provs.pop("coreml", None)
+        if not provs:
+            print("ERROR: No execution providers available")
+            sys.exit(1)
+
+    prov_names = ", ".join(p.upper() for p in provs)
     print("=" * 70)
     print("  ONNX Egglog Benchmark -- 3-Way Comparison")
-    print("  Target: MacBook M4 Pro 48GB, CPUExecutionProvider")
+    print(f"  Target: MacBook M4 Pro 48GB")
+    print(f"  Providers: {prov_names}")
     print(f"  ORT levels: {', '.join(levels)}")
     print(f"  Warmup: {WARMUP_RUNS} runs, Timed: {TIMED_RUNS} runs")
     print("=" * 70)
@@ -350,20 +417,47 @@ def main() -> None:
 
     all_results: list[BenchmarkResult] = []
 
-    for level_name, level in levels.items():
+    # Run CPU first to get ground truth outputs for error computation
+    # cpu_baselines[level_name][model_name] = baseline outputs
+    cpu_baselines: dict[str, dict[str, list[np.ndarray]]] = {}
+
+    # Ensure CPU runs first so we have ground truth
+    prov_order = list(provs.items())
+    if "cpu" in provs:
+        prov_order = [("cpu", provs["cpu"])] + [(k, v) for k, v in provs.items() if k != "cpu"]
+
+    for prov_name, prov_eps in prov_order:
         print(f"\n\n{'#'*70}")
-        print(f"  ORT Level: {level_name}")
+        print(f"  Execution Provider: {prov_name.upper()}")
         print(f"{'#'*70}")
-        for cfg in MODELS:
-            results = benchmark_model(cfg, level_name, level)
-            all_results.extend(results)
+        for level_name, level in levels.items():
+            print(f"\n\n{'#'*70}")
+            print(f"  ORT Level: {level_name}  |  Provider: {prov_name.upper()}")
+            print(f"{'#'*70}")
+            for cfg in MODELS:
+                # Get CPU baseline for error reference (if available)
+                cpu_ref = None
+                if prov_name != "cpu":
+                    cpu_ref = cpu_baselines.get(level_name, {}).get(cfg.name)
+
+                results, baseline_out = benchmark_model(
+                    cfg, level_name, level,
+                    provider_name=prov_name, providers=prov_eps,
+                    cpu_baseline_out=cpu_ref,
+                )
+                all_results.extend(results)
+
+                # Store CPU baseline for later use
+                if prov_name == "cpu":
+                    cpu_baselines.setdefault(level_name, {})[cfg.name] = baseline_out
 
     _print_summary(all_results)
 
     # Save results to JSON
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y%m%d_%H%M%S")
-    out_path = RESULTS_DIR / f"benchmark_{ts}.json"
+    prov_suffix = "_".join(provs.keys())
+    out_path = RESULTS_DIR / f"benchmark_{prov_suffix}_{ts}.json"
     with open(out_path, "w") as f:
         json.dump([asdict(r) for r in all_results], f, indent=2)
     print(f"\nResults saved to: {out_path}")

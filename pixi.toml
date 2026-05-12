@@ -9,7 +9,6 @@ platforms = ["osx-arm64"]
 python = "3.12.*"
 numpy = ">=1.26"
 pytest = ">=8.0"
-onnxruntime = ">=1.18"
 
 [pypi-dependencies]
 egglog = ">=13.0"
@@ -17,6 +16,7 @@ onnx = ">=1.16"
 onnxoptimizer = ">=0.3"
 pulp = ">=2.7"
 ultralytics = ">=8.3"
+onnxruntime = ">=1.23,<1.24"
 
 [tasks]
 test = "PYTHONPATH=. pytest tests/ -v"

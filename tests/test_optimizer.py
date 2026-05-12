@@ -10,8 +10,14 @@ from onnx_egglog import optimize
 
 def _run_inference(model, input_data, input_name="input"):
     """Run inference on a model and return the output."""
+    # Clamp IR version for ORT compatibility (PyPI ORT 1.23 supports up to 11)
+    m = model
+    if m.ir_version > 10:
+        m = onnx.ModelProto()
+        m.CopyFrom(model)
+        m.ir_version = 10
     sess = ort.InferenceSession(
-        model.SerializeToString(),
+        m.SerializeToString(),
         providers=["CPUExecutionProvider"],
     )
     return sess.run(None, {input_name: input_data})[0]
