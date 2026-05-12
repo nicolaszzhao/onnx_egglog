@@ -591,12 +591,39 @@ class GraphDecoder:
         return output_name
 
     def _dec_Concat2(self, tree: SExprNode) -> str:
-        a = self._decode_node(tree.children[0])
-        b = self._decode_node(tree.children[1])
+        """Decode binary Concat2, flattening left-leaning chains into N-ary.
+
+        The encoder converts N-ary ``Concat(a,b,c,d)`` into a chain
+        ``Concat2(Concat2(Concat2(a,b),c),d)``.  We reconstruct the
+        original N-ary ONNX ``Concat`` by collecting all inputs from the
+        chain into a single node.
+        """
         axis = tree.children[2]
+        inputs: list[str] = []
+        self._collect_concat2_inputs(tree, axis, inputs)
         output_name = self._fresh_name("concat")
-        self._nodes.append(helper.make_node("Concat", [a, b], [output_name], axis=axis))
+        self._nodes.append(
+            helper.make_node("Concat", inputs, [output_name], axis=axis)
+        )
         return output_name
+
+    def _collect_concat2_inputs(
+        self, tree: SExprNode, axis: int, inputs: list[str]
+    ) -> None:
+        """Walk left-leaning Concat2 chain and collect decoded inputs."""
+        left = tree.children[0]
+        # Flatten if left child is a same-axis Concat2 not yet decoded
+        # by another consumer (safe because encoder chains are linear).
+        if (
+            isinstance(left, SExprNode)
+            and left.head == "Concat2"
+            and left.children[2] == axis
+            and id(left) not in self._decoded_cache
+        ):
+            self._collect_concat2_inputs(left, axis, inputs)
+        else:
+            inputs.append(self._decode_node(left))
+        inputs.append(self._decode_node(tree.children[1]))
 
     def _dec_Identity(self, tree: SExprNode) -> str:
         return self._decode_node(tree.children[0])
