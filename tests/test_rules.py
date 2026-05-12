@@ -174,3 +174,156 @@ def test_no_rules_passthrough():
     """
     result = _run_egglog(facts, "$out")
     assert "GlobalAvgPool" in result
+
+
+# ------------------------------------------------------------------
+# LayerNorm fusion tests
+# ------------------------------------------------------------------
+
+
+def test_layernorm_fusion():
+    """Full 9-op LayerNorm decomposition → single LayerNorm.
+
+    Pattern: ReduceMean → Sub → Pow → ReduceMean → Add → Sqrt → Div → Mul → Add
+    """
+    facts = """
+    (let $x (Input "x"))
+    (let $gamma (Weight "gamma"))
+    (let $beta (Weight "beta"))
+    (let $pow_exp (Weight "pow_exp"))
+    (let $eps (Weight "eps"))
+
+    ;; mean = ReduceMean(x, axes=[-1], keepdims=1)
+    (let $mean (ReduceMean $x (ICons -1 (INil)) 1))
+    ;; sub = Sub(x, mean)
+    (let $sub (Sub $x $mean))
+    ;; sq = Pow(sub, 2)
+    (let $sq (Pow $sub $pow_exp))
+    ;; var = ReduceMean(sq, axes=[-1], keepdims=1)
+    (let $var (ReduceMean $sq (ICons -1 (INil)) 1))
+    ;; var_eps = Add(var, eps)
+    (let $var_eps (Add $var $eps))
+    ;; std = Sqrt(var_eps)
+    (let $std (Sqrt $var_eps))
+    ;; norm = Div(sub, std)
+    (let $norm (Div $sub $std))
+    ;; scaled = Mul(norm, gamma)
+    (let $scaled (Mul $norm $gamma))
+    ;; out = Add(scaled, beta)
+    (let $out (Add $scaled $beta))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "LayerNorm" in result
+    assert "ReduceMean" not in result
+    assert "Pow" not in result
+    assert "Sqrt" not in result
+
+
+def test_layernorm_reversed_mul():
+    """LayerNorm with Mul(gamma, norm) instead of Mul(norm, gamma)."""
+    facts = """
+    (let $x (Input "x"))
+    (let $gamma (Weight "gamma"))
+    (let $beta (Weight "beta"))
+    (let $pow_exp (Weight "pow_exp"))
+    (let $eps (Weight "eps"))
+    (let $mean (ReduceMean $x (ICons -1 (INil)) 1))
+    (let $sub (Sub $x $mean))
+    (let $sq (Pow $sub $pow_exp))
+    (let $var (ReduceMean $sq (ICons -1 (INil)) 1))
+    (let $var_eps (Add $var $eps))
+    (let $std (Sqrt $var_eps))
+    (let $norm (Div $sub $std))
+    (let $scaled (Mul $gamma $norm))
+    (let $out (Add $scaled $beta))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "LayerNorm" in result
+
+
+def test_layernorm_reversed_add_eps():
+    """LayerNorm with Add(eps, var) instead of Add(var, eps)."""
+    facts = """
+    (let $x (Input "x"))
+    (let $gamma (Weight "gamma"))
+    (let $beta (Weight "beta"))
+    (let $pow_exp (Weight "pow_exp"))
+    (let $eps (Weight "eps"))
+    (let $mean (ReduceMean $x (ICons -1 (INil)) 1))
+    (let $sub (Sub $x $mean))
+    (let $sq (Pow $sub $pow_exp))
+    (let $var (ReduceMean $sq (ICons -1 (INil)) 1))
+    (let $var_eps (Add $eps $var))
+    (let $std (Sqrt $var_eps))
+    (let $norm (Div $sub $std))
+    (let $scaled (Mul $norm $gamma))
+    (let $out (Add $scaled $beta))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "LayerNorm" in result
+
+
+# ------------------------------------------------------------------
+# GELU fusion tests
+# ------------------------------------------------------------------
+
+
+def test_gelu_fusion():
+    """GELU(x) = x * 0.5 * (1 + erf(x / sqrt(2))).
+
+    Layout: Mul(Mul(x, half), Add(Erf(Div(x, sqrt2)), one))
+    """
+    facts = """
+    (let $x (Input "x"))
+    (let $sqrt2 (Weight "sqrt2"))
+    (let $one (Weight "one"))
+    (let $half (Weight "half"))
+
+    ;; x_scaled = Div(x, sqrt2)
+    (let $x_scaled (Div $x $sqrt2))
+    ;; erf_out = Erf(x_scaled)
+    (let $erf_out (Erf $x_scaled))
+    ;; erf_add = Add(erf_out, one)
+    (let $erf_add (Add $erf_out $one))
+    ;; xhalf = Mul(x, half)
+    (let $xhalf (Mul $x $half))
+    ;; out = Mul(xhalf, erf_add)
+    (let $out (Mul $xhalf $erf_add))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "Gelu" in result
+    assert "Erf" not in result
+
+
+def test_gelu_reversed_add():
+    """GELU with Add(one, erf) instead of Add(erf, one)."""
+    facts = """
+    (let $x (Input "x"))
+    (let $sqrt2 (Weight "sqrt2"))
+    (let $one (Weight "one"))
+    (let $half (Weight "half"))
+    (let $x_scaled (Div $x $sqrt2))
+    (let $erf_out (Erf $x_scaled))
+    (let $erf_add (Add $one $erf_out))
+    (let $xhalf (Mul $x $half))
+    (let $out (Mul $xhalf $erf_add))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "Gelu" in result
+
+
+def test_gelu_reversed_outer_mul():
+    """GELU with Mul(erf_add, xhalf) instead of Mul(xhalf, erf_add)."""
+    facts = """
+    (let $x (Input "x"))
+    (let $sqrt2 (Weight "sqrt2"))
+    (let $one (Weight "one"))
+    (let $half (Weight "half"))
+    (let $x_scaled (Div $x $sqrt2))
+    (let $erf_out (Erf $x_scaled))
+    (let $erf_add (Add $erf_out $one))
+    (let $xhalf (Mul $x $half))
+    (let $out (Mul $erf_add $xhalf))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "Gelu" in result

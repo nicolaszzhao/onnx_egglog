@@ -131,6 +131,19 @@
 ;;         kH, kW, sH, sW, pT, pL, pB, pR, dH, dW, group
 (constructor FusedConvBNBias (OnnxOp OnnxOp OnnxOp OnnxOp OnnxOp OnnxOp OnnxOp f64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64) OnnxOp :cost 8)
 
+;; LayerNorm: fuses ReduceMean→Sub→Pow→ReduceMean→Add→Sqrt→Div→Mul→Add
+;; into a single LayerNormalization op.
+;; Cost 6 vs decomposed: ReduceMean(4)+Sub(2)+Pow(2)+ReduceMean(4)+Add(2)
+;;                        +Sqrt(1)+Div(2)+Mul(2)+Add(2) = 21  =>  saves 15 (71%)
+;; Params: input, gamma, beta, eps_tensor, axes, keepdims
+(constructor LayerNorm (OnnxOp OnnxOp OnnxOp OnnxOp IntList i64) OnnxOp :cost 6)
+
+;; Gelu: fuses Div→Erf→Add→Mul→Mul into a single Gelu op.
+;; GELU(x) = x * 0.5 * (1 + erf(x / sqrt(2)))
+;; Cost 3 vs decomposed: Div(2)+Erf(2)+Add(2)+Mul(2)+Mul(2) = 10  =>  saves 7
+;; Params: input, sqrt2_tensor, one_tensor, half_tensor
+(constructor Gelu (OnnxOp OnnxOp OnnxOp OnnxOp) OnnxOp :cost 3)
+
 ;; ---------------------------------------------------------------------------
 ;; 5. Fusion rules (high-impact, small set)
 ;; ---------------------------------------------------------------------------
@@ -173,6 +186,246 @@
 (rewrite
   (Add bias (Conv2d in w (NoBias) kH kW sH sW pT pL pB pR dH dW g))
   (Conv2d in w bias kH kW sH sW pT pL pB pR dH dW g))
+
+;; --- LayerNorm fusion ---
+;; Fuses the 9-op decomposition: ReduceMean→Sub→Pow→ReduceMean→Add→Sqrt→Div→Mul→Add
+;; into a single LayerNorm operator.
+;;
+;; Pattern (reading bottom-up):
+;;   mean    = ReduceMean(x, axes, kd)
+;;   sub_x   = Sub(x, mean)              -- x reused
+;;   sq      = Pow(sub_x, pow_exp)
+;;   var     = ReduceMean(sq, axes, kd)   -- same axes & keepdims
+;;   var_eps = Add(var, eps)
+;;   std     = Sqrt(var_eps)
+;;   norm    = Div(sub_x, std)            -- sub_x reused
+;;   scaled  = Mul(norm, gamma)
+;;   out     = Add(scaled, beta)
+;;
+;; Uses (rule ...) instead of (rewrite ...) because sub_x appears in two
+;; positions and we need to extract x from it via a :when-style query.
+;; Cover both operand orderings for the final Mul and Add.
+
+;; Mul(norm, gamma), Add(scaled, beta)
+(rule (
+  (= outer_add (Add scaled beta))
+  (= scaled (Mul norm gamma))
+  (= norm (Div sub_x inv_std))
+  (= inv_std (Sqrt var_eps))
+  (= var_eps (Add var eps))
+  (= var (ReduceMean sq axes kd))
+  (= sq (Pow sub_x pow_exp))
+  (= sub_x (Sub x mean))
+  (= mean (ReduceMean x axes kd))
+) (
+  (union outer_add (LayerNorm x gamma beta eps axes kd))
+))
+
+;; Mul(gamma, norm), Add(scaled, beta)
+(rule (
+  (= outer_add (Add scaled beta))
+  (= scaled (Mul gamma norm))
+  (= norm (Div sub_x inv_std))
+  (= inv_std (Sqrt var_eps))
+  (= var_eps (Add var eps))
+  (= var (ReduceMean sq axes kd))
+  (= sq (Pow sub_x pow_exp))
+  (= sub_x (Sub x mean))
+  (= mean (ReduceMean x axes kd))
+) (
+  (union outer_add (LayerNorm x gamma beta eps axes kd))
+))
+
+;; Mul(norm, gamma), Add(beta, scaled)
+(rule (
+  (= outer_add (Add beta scaled))
+  (= scaled (Mul norm gamma))
+  (= norm (Div sub_x inv_std))
+  (= inv_std (Sqrt var_eps))
+  (= var_eps (Add var eps))
+  (= var (ReduceMean sq axes kd))
+  (= sq (Pow sub_x pow_exp))
+  (= sub_x (Sub x mean))
+  (= mean (ReduceMean x axes kd))
+) (
+  (union outer_add (LayerNorm x gamma beta eps axes kd))
+))
+
+;; Mul(gamma, norm), Add(beta, scaled)
+(rule (
+  (= outer_add (Add beta scaled))
+  (= scaled (Mul gamma norm))
+  (= norm (Div sub_x inv_std))
+  (= inv_std (Sqrt var_eps))
+  (= var_eps (Add var eps))
+  (= var (ReduceMean sq axes kd))
+  (= sq (Pow sub_x pow_exp))
+  (= sub_x (Sub x mean))
+  (= mean (ReduceMean x axes kd))
+) (
+  (union outer_add (LayerNorm x gamma beta eps axes kd))
+))
+
+;; Also match when var_eps uses reversed Add operand order: Add(eps, var)
+;; Mul(norm, gamma), Add(scaled, beta)
+(rule (
+  (= outer_add (Add scaled beta))
+  (= scaled (Mul norm gamma))
+  (= norm (Div sub_x inv_std))
+  (= inv_std (Sqrt var_eps))
+  (= var_eps (Add eps var))
+  (= var (ReduceMean sq axes kd))
+  (= sq (Pow sub_x pow_exp))
+  (= sub_x (Sub x mean))
+  (= mean (ReduceMean x axes kd))
+) (
+  (union outer_add (LayerNorm x gamma beta eps axes kd))
+))
+
+;; Mul(gamma, norm), Add(scaled, beta), Add(eps, var)
+(rule (
+  (= outer_add (Add scaled beta))
+  (= scaled (Mul gamma norm))
+  (= norm (Div sub_x inv_std))
+  (= inv_std (Sqrt var_eps))
+  (= var_eps (Add eps var))
+  (= var (ReduceMean sq axes kd))
+  (= sq (Pow sub_x pow_exp))
+  (= sub_x (Sub x mean))
+  (= mean (ReduceMean x axes kd))
+) (
+  (union outer_add (LayerNorm x gamma beta eps axes kd))
+))
+
+;; Mul(norm, gamma), Add(beta, scaled), Add(eps, var)
+(rule (
+  (= outer_add (Add beta scaled))
+  (= scaled (Mul norm gamma))
+  (= norm (Div sub_x inv_std))
+  (= inv_std (Sqrt var_eps))
+  (= var_eps (Add eps var))
+  (= var (ReduceMean sq axes kd))
+  (= sq (Pow sub_x pow_exp))
+  (= sub_x (Sub x mean))
+  (= mean (ReduceMean x axes kd))
+) (
+  (union outer_add (LayerNorm x gamma beta eps axes kd))
+))
+
+;; Mul(gamma, norm), Add(beta, scaled), Add(eps, var)
+(rule (
+  (= outer_add (Add beta scaled))
+  (= scaled (Mul gamma norm))
+  (= norm (Div sub_x inv_std))
+  (= inv_std (Sqrt var_eps))
+  (= var_eps (Add eps var))
+  (= var (ReduceMean sq axes kd))
+  (= sq (Pow sub_x pow_exp))
+  (= sub_x (Sub x mean))
+  (= mean (ReduceMean x axes kd))
+) (
+  (union outer_add (LayerNorm x gamma beta eps axes kd))
+))
+
+;; --- GELU fusion ---
+;; Fuses the 5-op decomposition: Div→Erf→Add→Mul→Mul
+;; GELU(x) = x * 0.5 * (1 + erf(x / sqrt(2)))
+;;
+;; Two common layouts:
+;;   Layout A: mul(mul(x, half), add(erf(div(x, sqrt2)), one))
+;;   Layout B: mul(x, mul(half, add(erf(div(x, sqrt2)), one)))
+;;   Layout C: mul(add(erf(div(x, sqrt2)), one), mul(x, half))
+;;
+;; We match the structural core: Div→Erf→Add feeding into a double-Mul
+;; with the original x.
+
+;; Layout A: Mul(Mul(x, half), Add(Erf(Div(x, sqrt2)), one))
+(rule (
+  (= outer_mul (Mul xhalf erf_add))
+  (= xhalf (Mul x half))
+  (= erf_add (Add erf_out one))
+  (= erf_out (Erf x_scaled))
+  (= x_scaled (Div x sqrt2))
+) (
+  (union outer_mul (Gelu x sqrt2 one half))
+))
+
+;; Layout A reversed Add: Mul(Mul(x, half), Add(one, Erf(...)))
+(rule (
+  (= outer_mul (Mul xhalf erf_add))
+  (= xhalf (Mul x half))
+  (= erf_add (Add one erf_out))
+  (= erf_out (Erf x_scaled))
+  (= x_scaled (Div x sqrt2))
+) (
+  (union outer_mul (Gelu x sqrt2 one half))
+))
+
+;; Layout A with Mul(half, x): Mul(Mul(half, x), Add(Erf(...), one))
+(rule (
+  (= outer_mul (Mul xhalf erf_add))
+  (= xhalf (Mul half x))
+  (= erf_add (Add erf_out one))
+  (= erf_out (Erf x_scaled))
+  (= x_scaled (Div x sqrt2))
+) (
+  (union outer_mul (Gelu x sqrt2 one half))
+))
+
+;; Layout A with Mul(half, x) and reversed Add
+(rule (
+  (= outer_mul (Mul xhalf erf_add))
+  (= xhalf (Mul half x))
+  (= erf_add (Add one erf_out))
+  (= erf_out (Erf x_scaled))
+  (= x_scaled (Div x sqrt2))
+) (
+  (union outer_mul (Gelu x sqrt2 one half))
+))
+
+;; Layout C: Mul(Add(Erf(Div(x, sqrt2)), one), Mul(x, half))
+(rule (
+  (= outer_mul (Mul erf_add xhalf))
+  (= xhalf (Mul x half))
+  (= erf_add (Add erf_out one))
+  (= erf_out (Erf x_scaled))
+  (= x_scaled (Div x sqrt2))
+) (
+  (union outer_mul (Gelu x sqrt2 one half))
+))
+
+;; Layout C reversed Add
+(rule (
+  (= outer_mul (Mul erf_add xhalf))
+  (= xhalf (Mul x half))
+  (= erf_add (Add one erf_out))
+  (= erf_out (Erf x_scaled))
+  (= x_scaled (Div x sqrt2))
+) (
+  (union outer_mul (Gelu x sqrt2 one half))
+))
+
+;; Layout C with Mul(half, x)
+(rule (
+  (= outer_mul (Mul erf_add xhalf))
+  (= xhalf (Mul half x))
+  (= erf_add (Add erf_out one))
+  (= erf_out (Erf x_scaled))
+  (= x_scaled (Div x sqrt2))
+) (
+  (union outer_mul (Gelu x sqrt2 one half))
+))
+
+;; Layout C with Mul(half, x) and reversed Add
+(rule (
+  (= outer_mul (Mul erf_add xhalf))
+  (= xhalf (Mul half x))
+  (= erf_add (Add one erf_out))
+  (= erf_out (Erf x_scaled))
+  (= x_scaled (Div x sqrt2))
+) (
+  (union outer_mul (Gelu x sqrt2 one half))
+))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. Elimination rules

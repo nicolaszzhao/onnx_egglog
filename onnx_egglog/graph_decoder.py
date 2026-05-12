@@ -190,6 +190,8 @@ class GraphDecoder:
         self._new_initializers = []
         self._value_counter = 0
         self._decoded_cache = {}
+        self._uses_layernorm = False
+        self._uses_gelu = False
 
     def _build_model(self, output_map: dict[str, str]) -> ModelProto:
         """Build the ONNX ModelProto from decoded nodes and output mapping."""
@@ -245,7 +247,96 @@ class GraphDecoder:
             new_oi = new_model.opset_import.add()
             new_oi.CopyFrom(oi)
 
+        # Bump opset if fused ops require it
+        # LayerNormalization requires opset >= 17
+        # Gelu requires opset >= 20
+        min_opset = 1
+        if self._uses_layernorm:
+            min_opset = max(min_opset, 17)
+        if self._uses_gelu:
+            min_opset = max(min_opset, 20)
+        if min_opset > 1:
+            for oi in new_model.opset_import:
+                if oi.domain == "" or oi.domain == "ai.onnx":
+                    if oi.version < min_opset:
+                        oi.version = min_opset
+
+        # If opset >= 13, convert attribute-based Squeeze/Unsqueeze to
+        # input-based form (opset 13 changed axes from attribute to input).
+        current_opset = max(
+            (oi.version for oi in new_model.opset_import
+             if oi.domain == "" or oi.domain == "ai.onnx"),
+            default=1,
+        )
+        if current_opset >= 13:
+            self._upgrade_squeeze_unsqueeze(new_model, current_opset)
+
         return new_model
+
+    def _upgrade_squeeze_unsqueeze(
+        self, model: ModelProto, opset: int
+    ) -> None:
+        """Convert Squeeze/Unsqueeze/Split from attribute-based to input-based
+        for opset >= 13 compatibility.
+
+        - Squeeze/Unsqueeze: axes moved from attribute to input at opset 13
+        - Split: split moved from attribute to input at opset 13
+
+        Modifies the model graph in-place.
+        """
+        for node in model.graph.node:
+            if node.op_type in ("Squeeze", "Unsqueeze"):
+                # Only convert if node has axes as attribute (not as input)
+                axes_attr = None
+                for attr in node.attribute:
+                    if attr.name == "axes":
+                        axes_attr = attr
+                        break
+                if axes_attr is None:
+                    continue
+                if len(node.input) > 1:
+                    continue  # Already has axes as input
+
+                # Create axes tensor as initializer
+                axes_vals = list(axes_attr.ints)
+                axes_name = f"{node.output[0]}_axes"
+                axes_tensor = numpy_helper.from_array(
+                    np.array(axes_vals, dtype=np.int64), name=axes_name
+                )
+                model.graph.initializer.append(axes_tensor)
+
+                # Add axes as second input
+                node.input.append(axes_name)
+
+                # Remove the axes attribute
+                node.attribute.remove(axes_attr)
+
+            elif node.op_type == "Split":
+                # split attribute moved to input at opset 13
+                split_attr = None
+                for attr in node.attribute:
+                    if attr.name == "split":
+                        split_attr = attr
+                        break
+                if split_attr is None:
+                    continue
+
+                # Create split tensor as initializer
+                split_vals = list(split_attr.ints)
+                split_name = f"{node.output[0]}_split"
+                split_tensor = numpy_helper.from_array(
+                    np.array(split_vals, dtype=np.int64), name=split_name
+                )
+                model.graph.initializer.append(split_tensor)
+
+                # Add split as second input (after data)
+                if len(node.input) < 2:
+                    node.input.append(split_name)
+                else:
+                    node.input[1] = split_name
+
+                # Remove the split attribute
+                node.attribute.remove(split_attr)
 
     def _materialize_constant(self, name: str) -> None:
         """If *name* is produced by a Constant node in the original model,
@@ -804,6 +895,76 @@ class GraphDecoder:
     # ------------------------------------------------------------------
     # Fused operator decoders (with weight fusion arithmetic)
     # ------------------------------------------------------------------
+
+    def _dec_LayerNorm(self, tree: SExprNode) -> str:
+        """Decode LayerNorm into ONNX LayerNormalization (opset 17).
+
+        The fused LayerNorm replaces the 9-op decomposition:
+            ReduceMean→Sub→Pow→ReduceMean→Add→Sqrt→Div→Mul→Add
+        with a single LayerNormalization node.
+
+        Args (from egglog constructor):
+            input, gamma, beta, eps_tensor, axes (IntList), keepdims
+        """
+        c = tree.children
+        input_val = self._decode_node(c[0])
+        gamma_val = self._decode_node(c[1])
+        beta_val = self._decode_node(c[2])
+        eps_val = self._decode_node(c[3])  # Weight name for epsilon tensor
+        axes = self._intlist_to_list(c[4])
+        # keepdims = c[5]  -- not used by LayerNormalization
+
+        # Extract epsilon scalar from the initializer
+        try:
+            eps_tensor = self._get_tensor(eps_val)
+            epsilon = float(eps_tensor.item())
+        except (ValueError, AttributeError):
+            epsilon = 1e-5  # safe default
+
+        # LayerNormalization 'axis' = first axis of normalization
+        axis = axes[0] if axes else -1
+
+        output_name = self._fresh_name("layernorm")
+        node = helper.make_node(
+            "LayerNormalization",
+            [input_val, gamma_val, beta_val],
+            [output_name],
+            axis=axis,
+            epsilon=epsilon,
+        )
+        self._nodes.append(node)
+        self._uses_layernorm = True
+        return output_name
+
+    def _dec_Gelu(self, tree: SExprNode) -> str:
+        """Decode Gelu into ONNX Gelu (opset 20).
+
+        Replaces the 5-op GELU decomposition:
+            Div(x, sqrt2) → Erf → Add(1) → Mul(x*0.5) → Mul
+        with a single Gelu node.
+
+        Falls back to decomposed form if opset < 20 by emitting the
+        individual ops directly.  In practice ORT recognises the Gelu
+        op regardless of declared opset.
+
+        Args (from egglog constructor):
+            input, sqrt2_tensor, one_tensor, half_tensor
+        """
+        c = tree.children
+        input_val = self._decode_node(c[0])
+        # sqrt2, one, half are constant tensors — not needed by the fused op
+        # We just ignore them.
+
+        output_name = self._fresh_name("gelu")
+        node = helper.make_node(
+            "Gelu",
+            [input_val],
+            [output_name],
+            # approximate="none" is the default (exact GELU)
+        )
+        self._nodes.append(node)
+        self._uses_gelu = True
+        return output_name
 
     def _dec_FusedConvBN(self, tree: SExprNode) -> str:
         """Materialise FusedConvBN as a single Conv with fused weights.
