@@ -19,5 +19,5 @@ ultralytics = ">=8.3"
 
 [tasks]
 test = "PYTHONPATH=. pytest tests/ -v"
-benchmark = "python benchmark/bench_runner.py"
+benchmark = "python benchmark/run_benchmark.py"
 download-models = "python benchmark/download_models.py"
