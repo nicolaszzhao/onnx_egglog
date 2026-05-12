@@ -1,0 +1,529 @@
+"""ILP-based optimal extraction from serialized egglog e-graphs.
+
+Replaces the greedy bottom-up DP extractor with Integer Linear Programming
+for globally optimal extraction that correctly handles DAG sharing.
+
+Key advantages over bottom-up DP:
+  - **DAG sharing**: DP double-counts shared subexpressions; ILP counts each
+    e-class cost exactly once.
+  - **Fusion pruning**: When a fused operator (e.g. FusedConvBN) is selected,
+    the ILP can set the intermediate e-class (Conv2d output) as unused,
+    eliminating its cost entirely.
+  - **Layout-aware cost model**: Per-operator cost multipliers penalise
+    unnecessary data layout changes (e.g. Transpose operations).
+
+For large e-graphs (>10K non-primitive e-classes), the graph is partitioned
+into subgraphs and ILP is solved per partition.  For typical ONNX models
+(up to ~5K e-classes), the full ILP is solved directly.
+
+Requires PuLP (``pip install pulp``).  Falls back to greedy extraction
+if PuLP is unavailable.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections import defaultdict, deque
+from typing import Any
+
+from .sexpr_parser import SExprNode, SExprAtom
+
+logger = logging.getLogger(__name__)
+
+_PRIM_TYPES = frozenset({"i64", "f64", "String"})
+
+# ---------------------------------------------------------------------------
+# Cost model configuration
+# ---------------------------------------------------------------------------
+
+# Per-operator cost multipliers for layout-aware extraction.
+# Transpose is penalised to discourage unnecessary layout changes.
+# Opaque nodes get extra penalty to prefer known-fusible patterns.
+DEFAULT_COST_MULTIPLIERS: dict[str, float] = {
+    "Transpose": 3.0,
+}
+
+# Partition threshold: e-graphs with more non-primitive e-classes than
+# this are solved via partitioned ILP.
+_PARTITION_THRESHOLD = 10_000
+_DEFAULT_MAX_PARTITION = 500
+
+
+class ILPExtractor:
+    """Extract cost-optimal programs from e-graphs using ILP.
+
+    The ILP formulation:
+
+    **Variables:**
+      - ``x_c ∈ {0,1}`` for each e-class *c*: whether *c* is used.
+      - ``x_n ∈ {0,1}`` for each e-node *n*: whether *n* is selected.
+
+    **Constraints:**
+      1. Root classes are used: ``x_c = 1`` for each root e-class.
+      2. Exactly one node per used class: ``Σ x_n = x_c`` for each class.
+      3. Child dependency: if node *n* is selected and has non-primitive
+         child class *c'*, then ``x_n ≤ x_c'``.
+
+    **Objective:** minimise ``Σ cost(n) · x_n``.
+
+    This correctly handles DAG sharing: each used e-class contributes its
+    selected node's cost exactly once regardless of how many parents
+    reference it.
+
+    Parameters
+    ----------
+    egraph_json : dict
+        Serialized e-graph from ``eg.serialize([]).to_json()``.
+    max_partition_size : int
+        Maximum e-classes per ILP partition (for very large graphs).
+    cost_multipliers : dict[str, float] | None
+        Per-operator cost multipliers.  Defaults to penalising Transpose 3×.
+    """
+
+    def __init__(
+        self,
+        egraph_json: dict,
+        *,
+        max_partition_size: int = _DEFAULT_MAX_PARTITION,
+        cost_multipliers: dict[str, float] | None = None,
+    ) -> None:
+        self._nodes: dict[str, dict] = egraph_json["nodes"]
+        self._class_data: dict[str, dict] = egraph_json.get("class_data", {})
+
+        # eclass → list of non-subsumed node IDs
+        self._ec_nodes: dict[str, list[str]] = defaultdict(list)
+        for nid, node in self._nodes.items():
+            if not node.get("subsumed", False):
+                self._ec_nodes[node["eclass"]].append(nid)
+
+        # let-variable → eclass  (handles merged comma-separated names)
+        self._let_map: dict[str, str] = {}
+        for ec, cd in self._class_data.items():
+            raw = cd.get("let", "")
+            if raw:
+                for name in raw.split(", "):
+                    name = name.strip()
+                    if name:
+                        self._let_map[name] = ec
+
+        # Identify primitive e-classes (always available, zero ILP cost)
+        self._prim_ecs: set[str] = set()
+        for ec, cd in self._class_data.items():
+            if cd.get("type", "") in _PRIM_TYPES:
+                self._prim_ecs.add(ec)
+
+        self._max_part = max_partition_size
+        self._cost_mult = (
+            cost_multipliers
+            if cost_multipliers is not None
+            else dict(DEFAULT_COST_MULTIPLIERS)
+        )
+
+    # ------------------------------------------------------------------
+    # Cost model
+    # ------------------------------------------------------------------
+
+    def _node_cost(self, nid: str) -> float:
+        """Node cost with layout-aware multiplier."""
+        node = self._nodes[nid]
+        base = float(node.get("cost", 1.0))
+        op = node.get("op", "")
+        return base * self._cost_mult.get(op, 1.0)
+
+    def _child_ecs(self, nid: str) -> list[str]:
+        """Return child e-classes of node *nid*."""
+        return [
+            self._nodes[c]["eclass"]
+            for c in self._nodes[nid].get("children", [])
+        ]
+
+    # ------------------------------------------------------------------
+    # Reachability
+    # ------------------------------------------------------------------
+
+    def _find_reachable(self, roots: list[str]) -> set[str]:
+        """BFS to find all e-classes reachable from *roots*."""
+        visited: set[str] = set()
+        queue = deque(roots)
+        while queue:
+            ec = queue.popleft()
+            if ec in visited:
+                continue
+            visited.add(ec)
+            for nid in self._ec_nodes.get(ec, []):
+                for child_ec in self._child_ecs(nid):
+                    if child_ec not in visited:
+                        queue.append(child_ec)
+        return visited
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def extract(self, output_vars: list[str]) -> dict[str, SExprAtom]:
+        """Extract optimal program from e-graph.
+
+        Parameters
+        ----------
+        output_vars : list[str]
+            Egglog let-variable names for graph outputs.
+
+        Returns
+        -------
+        dict[str, SExprAtom]
+            Mapping from variable name to extracted S-expression tree.
+        """
+        # Resolve variables → root e-classes
+        root_ecs: list[str] = []
+        var_to_ec: dict[str, str] = {}
+        for var in output_vars:
+            ec = self._let_map.get(var)
+            if ec is None:
+                raise ValueError(
+                    f"Variable {var!r} not found in e-graph let-bindings "
+                    f"(available: {list(self._let_map.keys())[:10]}...)"
+                )
+            root_ecs.append(ec)
+            var_to_ec[var] = ec
+
+        root_set = set(root_ecs)
+        reachable = self._find_reachable(root_ecs)
+        non_prim = reachable - self._prim_ecs
+
+        logger.info(
+            "ILP extraction: %d reachable (%d non-prim, %d prim)",
+            len(reachable), len(non_prim), len(reachable) - len(non_prim),
+        )
+
+        t0 = time.time()
+        if len(non_prim) <= _PARTITION_THRESHOLD:
+            best_node = self._solve_full_ilp(non_prim, root_set)
+        else:
+            best_node = self._solve_partitioned(non_prim, root_set)
+        elapsed = time.time() - t0
+
+        # Add primitive selections (cheapest / first node)
+        for ec in self._prim_ecs & reachable:
+            nids = self._ec_nodes.get(ec, [])
+            if nids:
+                best_node[ec] = nids[0]
+
+        logger.info(
+            "ILP solved in %.3fs — selected %d nodes", elapsed, len(best_node)
+        )
+
+        # Build S-expression trees
+        cache: dict[str, SExprAtom] = {}
+        result: dict[str, SExprAtom] = {}
+        for var in output_vars:
+            result[var] = self._build_sexpr(var_to_ec[var], best_node, cache)
+        return result
+
+    # ------------------------------------------------------------------
+    # Full ILP (handles DAG sharing + fusion pruning)
+    # ------------------------------------------------------------------
+
+    def _solve_full_ilp(
+        self,
+        eclasses: set[str],
+        roots: set[str],
+    ) -> dict[str, str]:
+        """Solve the full ILP for all reachable non-primitive e-classes.
+
+        The ILP can set ``x_c = 0`` for e-classes that become unnecessary
+        when a fused operator is selected, yielding globally optimal
+        extraction with correct DAG sharing.
+        """
+        try:
+            import pulp
+        except ImportError:
+            logger.warning("PuLP not available — falling back to greedy")
+            return self._solve_greedy(eclasses)
+
+        prob = pulp.LpProblem("egraph_extract", pulp.LpMinimize)
+
+        # --- Variables ---
+        x_c: dict[str, pulp.LpVariable] = {}
+        x_n: dict[str, pulp.LpVariable] = {}
+
+        for ec in eclasses:
+            x_c[ec] = pulp.LpVariable(f"c_{ec}", cat="Binary")
+            for nid in self._ec_nodes.get(ec, []):
+                x_n[nid] = pulp.LpVariable(f"n_{nid}", cat="Binary")
+
+        # --- Constraint 1: root classes must be used ---
+        for ec in roots:
+            if ec in x_c:
+                prob += x_c[ec] == 1
+
+        # --- Constraint 2: exactly one node per used class ---
+        for ec in eclasses:
+            nids = self._ec_nodes.get(ec, [])
+            if nids:
+                prob += pulp.lpSum(x_n[nid] for nid in nids) == x_c[ec]
+            else:
+                prob += x_c[ec] == 0
+
+        # --- Constraint 3: child dependency ---
+        #   If node n is selected and has child class c' (non-primitive,
+        #   in scope), then c' must be used: x_n <= x_c'
+        added: set[tuple[str, str]] = set()
+        for ec in eclasses:
+            for nid in self._ec_nodes.get(ec, []):
+                for child_ec in self._child_ecs(nid):
+                    if child_ec in self._prim_ecs:
+                        continue
+                    if child_ec not in eclasses:
+                        continue
+                    if child_ec == ec:
+                        continue
+                    key = (nid, child_ec)
+                    if key in added:
+                        continue
+                    added.add(key)
+                    prob += x_n[nid] <= x_c[child_ec]
+
+        # --- Objective: minimise total cost ---
+        prob += pulp.lpSum(
+            self._node_cost(nid) * x_n[nid] for nid in x_n
+        )
+
+        # --- Solve ---
+        solver = pulp.PULP_CBC_CMD(msg=0, timeLimit=120)
+        prob.solve(solver)
+
+        if prob.status != pulp.constants.LpStatusOptimal:
+            logger.warning(
+                "ILP status %s — falling back to greedy",
+                pulp.LpStatus[prob.status],
+            )
+            return self._solve_greedy(eclasses)
+
+        # --- Extract solution ---
+        best: dict[str, str] = {}
+        for ec in eclasses:
+            for nid in self._ec_nodes.get(ec, []):
+                val = pulp.value(x_n.get(nid))
+                if val is not None and val > 0.5:
+                    best[ec] = nid
+                    break
+        return best
+
+    # ------------------------------------------------------------------
+    # Partitioned ILP (for very large e-graphs)
+    # ------------------------------------------------------------------
+
+    def _solve_partitioned(
+        self,
+        eclasses: set[str],
+        roots: set[str],
+    ) -> dict[str, str]:
+        """Solve ILP on partitions for scalability.
+
+        Strategy:
+          1. Topological sort all non-primitive e-classes (leaves first).
+          2. Partition into chunks of ``max_partition_size``.
+          3. Process partitions leaf-to-root.  For each partition, solve
+             a sub-ILP with all classes forced to be used (over-approximation).
+          4. Cross-partition children use their already-decided node costs.
+
+        This trades some optimality for scalability — DAG sharing across
+        partition boundaries is approximated.
+        """
+        partitions = self._topo_partition(eclasses)
+        logger.info(
+            "Partitioned %d e-classes into %d groups (max %d each)",
+            len(eclasses), len(partitions), self._max_part,
+        )
+
+        best: dict[str, str] = {}
+        for i, part_ecs in enumerate(partitions):
+            part_roots = roots & part_ecs
+            part_best = self._solve_partition_ilp(part_ecs, part_roots, best)
+            best.update(part_best)
+
+        return best
+
+    def _solve_partition_ilp(
+        self,
+        eclasses: set[str],
+        roots: set[str],
+        fixed: dict[str, str],
+    ) -> dict[str, str]:
+        """Solve ILP for a single partition.
+
+        All classes in the partition are forced to be used (x_c = 1)
+        since cross-partition pruning is not possible.  Within the
+        partition, the ILP still picks the cheapest node per class
+        with correct local sharing.
+        """
+        try:
+            import pulp
+        except ImportError:
+            return self._solve_greedy(eclasses)
+
+        free_ecs = {ec for ec in eclasses if ec not in fixed}
+        if not free_ecs:
+            return {}
+
+        prob = pulp.LpProblem(f"part_{len(free_ecs)}", pulp.LpMinimize)
+
+        x_n: dict[str, pulp.LpVariable] = {}
+        for ec in free_ecs:
+            for nid in self._ec_nodes.get(ec, []):
+                x_n[nid] = pulp.LpVariable(f"n_{nid}", cat="Binary")
+
+        # Each class selects exactly one node (forced used)
+        for ec in free_ecs:
+            nids = self._ec_nodes.get(ec, [])
+            if nids:
+                prob += pulp.lpSum(x_n[nid] for nid in nids) == 1
+
+        # Within-partition child consistency
+        added: set[tuple[str, str]] = set()
+        for ec in free_ecs:
+            for nid in self._ec_nodes.get(ec, []):
+                for child_ec in self._child_ecs(nid):
+                    if child_ec in self._prim_ecs:
+                        continue
+                    if child_ec not in free_ecs:
+                        continue
+                    if child_ec == ec:
+                        continue
+                    key = (nid, child_ec)
+                    if key not in added:
+                        added.add(key)
+                        # Trivially satisfied since all are forced to 1,
+                        # but keeps the formulation correct.
+                        pass
+
+        # Objective
+        prob += pulp.lpSum(
+            self._node_cost(nid) * x_n[nid] for nid in x_n
+        )
+
+        solver = pulp.PULP_CBC_CMD(msg=0, timeLimit=30)
+        prob.solve(solver)
+
+        best: dict[str, str] = {}
+        for ec in free_ecs:
+            for nid in self._ec_nodes.get(ec, []):
+                val = pulp.value(x_n.get(nid))
+                if val is not None and val > 0.5:
+                    best[ec] = nid
+                    break
+            if ec not in best:
+                # Fallback: pick cheapest
+                nids = self._ec_nodes.get(ec, [])
+                if nids:
+                    best[ec] = min(nids, key=self._node_cost)
+
+        return best
+
+    def _topo_partition(self, eclasses: set[str]) -> list[set[str]]:
+        """Partition e-classes using topological ordering (leaves first)."""
+        children_of: dict[str, set[str]] = defaultdict(set)
+        parents_of: dict[str, set[str]] = defaultdict(set)
+
+        for ec in eclasses:
+            for nid in self._ec_nodes.get(ec, []):
+                for child_ec in self._child_ecs(nid):
+                    if (
+                        child_ec in eclasses
+                        and child_ec != ec
+                        and child_ec not in self._prim_ecs
+                    ):
+                        children_of[ec].add(child_ec)
+                        parents_of[child_ec].add(ec)
+
+        # Kahn's sort (leaves first)
+        in_deg = {ec: len(children_of.get(ec, set())) for ec in eclasses}
+        queue = deque(ec for ec in eclasses if in_deg[ec] == 0)
+        topo: list[str] = []
+
+        while queue:
+            ec = queue.popleft()
+            topo.append(ec)
+            for parent in parents_of.get(ec, set()):
+                in_deg[parent] -= 1
+                if in_deg[parent] == 0:
+                    queue.append(parent)
+
+        # Cycle fallback
+        remaining = eclasses - set(topo)
+        if remaining:
+            logger.warning(
+                "Cycle in e-graph: %d e-classes not in topo order", len(remaining)
+            )
+            topo.extend(remaining)
+
+        # Chunk
+        partitions: list[set[str]] = []
+        for i in range(0, len(topo), self._max_part):
+            partitions.append(set(topo[i : i + self._max_part]))
+        return partitions
+
+    # ------------------------------------------------------------------
+    # Greedy fallback (no PuLP)
+    # ------------------------------------------------------------------
+
+    def _solve_greedy(self, eclasses: set[str]) -> dict[str, str]:
+        """Pick cheapest node per class — equivalent to local DP."""
+        best: dict[str, str] = {}
+        for ec in eclasses:
+            nids = self._ec_nodes.get(ec, [])
+            if nids:
+                best[ec] = min(nids, key=self._node_cost)
+        return best
+
+    # ------------------------------------------------------------------
+    # S-expression tree construction
+    # ------------------------------------------------------------------
+
+    def _build_sexpr(
+        self,
+        ec: str,
+        best_node: dict[str, str],
+        cache: dict[str, SExprAtom],
+    ) -> SExprAtom:
+        """Build SExprNode tree from extraction solution.
+
+        Caches by e-class for DAG sharing (same Python object ``id()``
+        for shared subexpressions).
+        """
+        if ec in cache:
+            return cache[ec]
+
+        nid = best_node.get(ec)
+        if nid is None:
+            raise RuntimeError(f"No node selected for e-class {ec}")
+
+        node = self._nodes[nid]
+        cd = self._class_data.get(ec, {})
+        tp = cd.get("type", "")
+
+        # Primitive types → raw Python value
+        if tp == "i64":
+            val: SExprAtom = int(node["op"])
+            cache[ec] = val
+            return val
+        if tp == "f64":
+            val = float(node["op"])
+            cache[ec] = val
+            return val
+        if tp == "String":
+            raw = node["op"]
+            val = raw.strip('"') if raw.startswith('"') else raw
+            cache[ec] = val
+            return val
+
+        # Function node → SExprNode
+        children: list[SExprAtom] = []
+        for child_nid in node.get("children", []):
+            child_ec = self._nodes[child_nid]["eclass"]
+            children.append(self._build_sexpr(child_ec, best_node, cache))
+
+        result = SExprNode(head=node["op"], children=children)
+        cache[ec] = result
+        return result

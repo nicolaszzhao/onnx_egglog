@@ -12,7 +12,7 @@ Pipeline:
         2. Load ``rules.egg`` (datatypes + rewrite rules + cost model)
         3. Combine rules + graph facts + ``(run N)``
         4. Execute via ``egglog.bindings.EGraph`` (Rust FFI)
-        5. Serialize e-graph → JSON → Python-based cost extraction
+        5. Serialize e-graph → JSON → ILP-based cost-optimal extraction
         6. Decode SExprNode trees → ONNX ModelProto
         7. Post-extraction CSE (restore DAG sharing)
         8. Weight fusion arithmetic (done in decoder for fused ops)
@@ -30,7 +30,7 @@ from onnx import ModelProto
 
 from .graph_encoder import GraphEncoder, EncoderResult
 from .graph_decoder import GraphDecoder
-from .egraph_extractor import EGraphExtractor
+from .ilp_extractor import ILPExtractor
 from .cse import eliminate_common_subexpressions
 
 logger = logging.getLogger(__name__)
@@ -65,6 +65,9 @@ class EgglogOptimizer:
 
     All optimization knowledge is in ``rules.egg``.  This class only
     handles encoding, execution, and decoding — no heuristics.
+
+    Extraction uses ILP (Integer Linear Programming) for globally optimal
+    selection with correct DAG sharing and fusion pruning.
     """
 
     def __init__(
@@ -72,10 +75,12 @@ class EgglogOptimizer:
         *,
         max_iterations: int = 10,
         rules_path: Optional[Path] = None,
+        cost_multipliers: dict[str, float] | None = None,
     ):
         self.max_iterations = max_iterations
         self.rules_path = rules_path or _RULES_PATH
         self._rules_text: Optional[str] = None
+        self._cost_multipliers = cost_multipliers
 
     @property
     def rules_text(self) -> str:
@@ -87,7 +92,7 @@ class EgglogOptimizer:
         """Run the full optimization pipeline and return the optimised model.
 
         Stage 1: Standard onnx-optimizer (safe passes + shape-aware Gemm fusion)
-        Stage 2: Egglog equality saturation (structural fusion, no shape info)
+        Stage 2: Egglog equality saturation with ILP extraction
 
         Args:
             model: Input ONNX model (not modified).
@@ -106,7 +111,6 @@ class EgglogOptimizer:
         )
 
         # --- Stage 2: Egglog equality saturation ---
-        # Lazy import so egglog loading doesn't slow module import
         import egglog.bindings as eb
 
         # 1. Encode
@@ -127,10 +131,15 @@ class EgglogOptimizer:
         cmds = eg.parse_program(program)
         eg.run_program(*cmds)
 
-        # 4. Serialize e-graph and extract via Python (fast path)
+        # 4. Serialize e-graph → JSON
         serialized = eg.serialize([])
         data = json.loads(serialized.to_json())
-        extractor = EGraphExtractor(data)
+
+        # 5. ILP-based optimal extraction
+        extractor = ILPExtractor(
+            data,
+            cost_multipliers=self._cost_multipliers,
+        )
 
         # Map output ONNX names to their egglog variable names
         output_var_to_name: dict[str, str] = {}
@@ -139,15 +148,15 @@ class EgglogOptimizer:
                 output_var_to_name[egglog_var] = onnx_name
 
         extracted_trees = extractor.extract(enc.output_vars)
-        logger.info("Extracted %d graph outputs via serialized e-graph",
-                     len(extracted_trees))
+        logger.info(
+            "Extracted %d graph outputs via ILP", len(extracted_trees)
+        )
 
         if not extracted_trees:
             logger.warning("No extraction results — returning original model")
             return model
 
-        # 5. Decode SExprNode trees directly (no termdag needed)
-        # Remap from egglog var names to ONNX output names
+        # 6. Decode SExprNode trees → ONNX ModelProto
         named_trees = {
             output_var_to_name.get(var, var): tree
             for var, tree in extracted_trees.items()
@@ -158,10 +167,10 @@ class EgglogOptimizer:
         )
         optimized = decoder.decode_sexprs(named_trees)
 
-        # 6. Post-extraction CSE
+        # 7. Post-extraction CSE
         optimized = eliminate_common_subexpressions(optimized)
 
-        # 7. Validate
+        # 8. Validate
         try:
             onnx.checker.check_model(optimized)
         except onnx.checker.ValidationError as e:
@@ -179,12 +188,7 @@ class EgglogOptimizer:
     # ------------------------------------------------------------------
 
     def _build_program(self, enc: EncoderResult) -> str:
-        """Assemble the egglog program: rules + facts + run (no extract).
-
-        Extraction is handled by Python-based serialized e-graph extraction
-        instead of egglog's ``(extract ...)`` command, which is prohibitively
-        slow on large graphs.
-        """
+        """Assemble the egglog program: rules + facts + run."""
         parts = [
             self.rules_text,
             "",
