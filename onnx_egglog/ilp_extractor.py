@@ -9,8 +9,10 @@ Key advantages over bottom-up DP:
   - **Fusion pruning**: When a fused operator (e.g. FusedConvBN) is selected,
     the ILP can set the intermediate e-class (Conv2d output) as unused,
     eliminating its cost entirely.
-  - **Layout-aware cost model**: Per-operator cost multipliers penalise
-    unnecessary data layout changes (e.g. Transpose operations).
+  - **Dimension-aware cost model**: When shape metadata is available (from
+    ONNX shape inference), operator costs are scaled by output tensor size
+    to reflect actual compute/memory cost.  Without shapes, falls back to
+    the static per-operator costs from rules.egg.
 
 For large e-graphs (>10K non-primitive e-classes), the graph is partitioned
 into subgraphs and ILP is solved per partition.  For typical ONNX models
@@ -23,6 +25,7 @@ if PuLP is unavailable.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections import defaultdict, deque
 from typing import Any
@@ -44,10 +47,26 @@ DEFAULT_COST_MULTIPLIERS: dict[str, float] = {
     "Transpose": 3.0,
 }
 
+# Reference tensor size for dimension-aware cost scaling.
+# Tensors smaller than this keep their static cost; larger tensors
+# get proportionally more expensive.  Chosen so that a 100×100
+# activation (typical mid-network feature map) maps to scale=1.0.
+_REFERENCE_NUMEL = 10_000
+
 # Partition threshold: e-graphs with more non-primitive e-classes than
 # this are solved via partitioned ILP.
 _PARTITION_THRESHOLD = 10_000
 _DEFAULT_MAX_PARTITION = 500
+
+
+def _numel(shape: list[int]) -> int:
+    """Compute number of elements from a shape, returning 0 for dynamic dims."""
+    n = 1
+    for d in shape:
+        if d <= 0:
+            return 0  # dynamic dim — can't compute
+        n *= d
+    return n
 
 
 class ILPExtractor:
@@ -71,6 +90,17 @@ class ILPExtractor:
     selected node's cost exactly once regardless of how many parents
     reference it.
 
+    **Dimension-aware costs:** When ``var_shapes`` is provided (from ONNX
+    shape inference), operator costs are scaled by
+    ``max(1.0, sqrt(numel / reference))``.  This ensures:
+
+    - Costs never decrease below the static baseline.
+    - Operators on larger tensors are proportionally more expensive.
+    - Cost *ratios* within an e-class are preserved (equivalent nodes
+      produce the same output shape, so scaling cancels out).
+    - Cross-class trade-offs correctly reflect tensor size: eliminating
+      a large intermediate tensor saves more than eliminating a small one.
+
     Parameters
     ----------
     egraph_json : dict
@@ -79,6 +109,10 @@ class ILPExtractor:
         Maximum e-classes per ILP partition (for very large graphs).
     cost_multipliers : dict[str, float] | None
         Per-operator cost multipliers.  Defaults to penalising Transpose 3×.
+    var_shapes : dict[str, list[int]] | None
+        Egglog variable name → output tensor shape.  Used for
+        dimension-aware cost scaling.  If ``None``, falls back to
+        static costs from rules.egg.
     """
 
     def __init__(
@@ -87,6 +121,7 @@ class ILPExtractor:
         *,
         max_partition_size: int = _DEFAULT_MAX_PARTITION,
         cost_multipliers: dict[str, float] | None = None,
+        var_shapes: dict[str, list[int]] | None = None,
     ) -> None:
         self._nodes: dict[str, dict] = egraph_json["nodes"]
         self._class_data: dict[str, dict] = egraph_json.get("class_data", {})
@@ -120,15 +155,54 @@ class ILPExtractor:
             else dict(DEFAULT_COST_MULTIPLIERS)
         )
 
+        # Build e-class → shape mapping for dimension-aware costs
+        self._ec_shapes: dict[str, list[int]] = {}
+        if var_shapes:
+            for var, shape in var_shapes.items():
+                ec = self._let_map.get(var)
+                if ec:
+                    self._ec_shapes[ec] = shape
+            logger.info(
+                "Dimension-aware costs: %d/%d e-classes have shape info",
+                len(self._ec_shapes),
+                len(self._ec_nodes),
+            )
+
     # ------------------------------------------------------------------
     # Cost model
     # ------------------------------------------------------------------
 
     def _node_cost(self, nid: str) -> float:
-        """Node cost with layout-aware multiplier."""
+        """Node cost with layout-aware multiplier and dimension scaling.
+
+        The cost formula is::
+
+            cost = static_cost × dim_scale × op_multiplier
+
+        where:
+        - ``static_cost`` comes from the egglog ``:cost`` annotation.
+        - ``dim_scale = max(1.0, sqrt(numel / REFERENCE_NUMEL))``
+          when shape info is available; 1.0 otherwise.
+        - ``op_multiplier`` is the per-operator penalty (e.g. 3× for
+          Transpose).
+
+        Dimension scaling preserves relative cost ordering within each
+        e-class (equivalent nodes produce the same shape) while correctly
+        amplifying savings from fusion on larger tensors.
+        """
         node = self._nodes[nid]
         base = float(node.get("cost", 1.0))
         op = node.get("op", "")
+
+        # Dimension-aware scaling
+        if self._ec_shapes:
+            ec = node["eclass"]
+            shape = self._ec_shapes.get(ec)
+            if shape:
+                numel = _numel(shape)
+                if numel > 0:
+                    base *= max(1.0, math.sqrt(numel / _REFERENCE_NUMEL))
+
         return base * self._cost_mult.get(op, 1.0)
 
     def _child_ecs(self, nid: str) -> list[str]:

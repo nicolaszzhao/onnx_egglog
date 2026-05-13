@@ -7,12 +7,14 @@ Usage::
 
 Pipeline:
     Stage 1: Standard onnx-optimizer (safe elimination + shape-aware fusion)
+    Stage 1b: Shape inference (annotates tensor shapes for cost model)
     Stage 2: Egglog equality saturation
         1. Encode ONNX graph → egglog program string (full attribute encoding)
         2. Load ``rules.egg`` (datatypes + rewrite rules + cost model)
         3. Combine rules + graph facts + ``(run N)``
         4. Execute via ``egglog.bindings.EGraph`` (Rust FFI)
         5. Serialize e-graph → JSON → ILP-based cost-optimal extraction
+           (with dimension-aware costs from shape metadata)
         6. Decode SExprNode trees → ONNX ModelProto
         7. Post-extraction CSE (restore DAG sharing)
         8. Weight fusion arithmetic (done in decoder for fused ops)
@@ -26,7 +28,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import onnx
-from onnx import ModelProto
+from onnx import ModelProto, ValueInfoProto
 
 from .graph_encoder import GraphEncoder, EncoderResult
 from .graph_decoder import GraphDecoder
@@ -92,6 +94,7 @@ class EgglogOptimizer:
         """Run the full optimization pipeline and return the optimised model.
 
         Stage 1: Standard onnx-optimizer (safe passes + shape-aware Gemm fusion)
+        Stage 1b: Shape inference (annotates tensor shapes for cost model)
         Stage 2: Egglog equality saturation with ILP extraction
 
         Args:
@@ -108,6 +111,14 @@ class EgglogOptimizer:
             "Stage 1 (std optimizer): %d nodes after %d passes",
             len(model.graph.node),
             len(_STD_PASSES),
+        )
+
+        # --- Stage 1b: Shape inference ---
+        model = _run_shape_inference(model)
+        shape_info = _collect_shape_info(model)
+        logger.info(
+            "Shape inference: %d values with known shapes",
+            len(shape_info),
         )
 
         # --- Stage 2: Egglog equality saturation ---
@@ -135,10 +146,17 @@ class EgglogOptimizer:
         serialized = eg.serialize([])
         data = json.loads(serialized.to_json())
 
-        # 5. ILP-based optimal extraction
+        # 5. ILP-based optimal extraction (with dimension-aware costs)
+        # Build egglog-var → shape mapping for the extractor
+        var_shapes: dict[str, list[int]] = {}
+        for onnx_name, egglog_var in enc.value_map.items():
+            if onnx_name in shape_info:
+                var_shapes[egglog_var] = shape_info[onnx_name]
+
         extractor = ILPExtractor(
             data,
             cost_multipliers=self._cost_multipliers,
+            var_shapes=var_shapes,
         )
 
         # Map output ONNX names to their egglog variable names
@@ -199,3 +217,72 @@ class EgglogOptimizer:
             f"(run {self.max_iterations})",
         ]
         return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Shape inference helpers
+# ---------------------------------------------------------------------------
+
+
+def _run_shape_inference(model: ModelProto) -> ModelProto:
+    """Run ONNX shape inference, returning the annotated model.
+
+    Falls back to the original model if inference fails (e.g., custom ops
+    or unsupported opsets).
+    """
+    try:
+        return onnx.shape_inference.infer_shapes(model)
+    except Exception as e:
+        logger.warning("Shape inference failed (continuing without): %s", e)
+        return model
+
+
+def _extract_shape(vi: ValueInfoProto) -> list[int] | None:
+    """Extract shape from a ValueInfoProto.
+
+    Returns ``None`` if the tensor type has no shape field.
+    Dynamic dimensions are represented as ``-1``.
+    """
+    if not vi.type.HasField("tensor_type"):
+        return None
+    tt = vi.type.tensor_type
+    if not tt.HasField("shape"):
+        return None
+    shape: list[int] = []
+    for dim in tt.shape.dim:
+        if dim.dim_value > 0:
+            shape.append(dim.dim_value)
+        else:
+            shape.append(-1)  # dynamic or symbolic dim
+    return shape if shape else None
+
+
+def _collect_shape_info(model: ModelProto) -> dict[str, list[int]]:
+    """Collect output shapes for all values in a shape-inferred model.
+
+    Returns a dict mapping ONNX value names to their shapes.
+    Only includes values with fully or partially known shapes.
+    """
+    shapes: dict[str, list[int]] = {}
+
+    # Intermediate values (populated by shape inference)
+    for vi in model.graph.value_info:
+        shape = _extract_shape(vi)
+        if shape:
+            shapes[vi.name] = shape
+
+    # Graph inputs
+    for inp in model.graph.input:
+        if inp.name not in shapes:
+            shape = _extract_shape(inp)
+            if shape:
+                shapes[inp.name] = shape
+
+    # Graph outputs
+    for out in model.graph.output:
+        if out.name not in shapes:
+            shape = _extract_shape(out)
+            if shape:
+                shapes[out.name] = shape
+
+    return shapes
