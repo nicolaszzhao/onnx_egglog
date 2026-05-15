@@ -151,6 +151,41 @@ def test_add_bias_into_conv():
     assert '"b"' in result  # bias should be in the Conv
 
 
+def test_add_bias_into_conv_constant():
+    """Add(Conv(NoBias), Constant) → Conv(Constant) should also fuse."""
+    facts = """
+    (let $x (Input "x"))
+    (let $w (Weight "w"))
+    (let $b (Constant "bias_const"))
+    (let $conv (Conv2d $x $w (NoBias) 3 3 1 1 0 0 0 0 1 1 1))
+    (let $out (Add $conv $b))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "Conv2d" in result
+    assert "Add" not in result
+    assert '"bias_const"' in result
+
+
+def test_add_skip_connection_not_fused_as_bias():
+    """Add(Conv(NoBias), <computation>) must NOT fuse into Conv bias.
+
+    A skip connection (e.g. Relu output) is not a valid Conv bias tensor.
+    The rule should only match Weight or Constant operands.
+    """
+    facts = """
+    (let $x (Input "x"))
+    (let $w (Weight "w"))
+    (let $skip (Relu $x))
+    (let $conv (Conv2d $x $w (NoBias) 3 3 1 1 0 0 0 0 1 1 1))
+    (let $out (Add $conv $skip))
+    """
+    result = _run_egglog(facts, "$out")
+    # The Add should remain — skip connection is not a valid bias
+    assert "Add" in result
+    # Conv should still have NoBias
+    assert "NoBias" in result
+
+
 def test_pad_conv_fusion():
     """Pad + Conv → Conv with merged padding."""
     facts = """
