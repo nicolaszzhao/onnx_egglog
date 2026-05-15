@@ -95,9 +95,14 @@ class EGraphExtractor:
         # Build SExprNode trees (DAG-shared via cache)
         sexpr_cache: dict[str, SExprAtom] = {}
         result: dict[str, SExprAtom] = {}
-        for var, ec in output_eclasses.items():
-            tree = self._build_sexpr(ec, best_nid, sexpr_cache)
-            result[var] = tree
+        old_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(max(old_limit, 10000))
+        try:
+            for var, ec in output_eclasses.items():
+                tree = self._build_sexpr(ec, best_nid, sexpr_cache)
+                result[var] = tree
+        finally:
+            sys.setrecursionlimit(old_limit)
 
         return result
 
