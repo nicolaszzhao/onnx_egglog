@@ -159,3 +159,45 @@ def test_encode_transpose():
     result = enc.encode(model.graph)
     assert "ICons" in result.program
     assert "INil" in result.program
+
+
+def test_encode_6plus_inputs_warns(caplog):
+    """Ops with 6+ inputs should emit a warning about dropped inputs."""
+    import logging
+
+    # Create a fake op with 7 inputs using opaque encoding
+    inputs_info = [
+        helper.make_tensor_value_info(f"x{i}", TensorProto.FLOAT, [1, 10])
+        for i in range(7)
+    ]
+    Y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 10])
+
+    inits = [
+        numpy_helper.from_array(
+            np.random.randn(1, 10).astype(np.float32), name=f"x{i}"
+        )
+        for i in range(7)
+    ]
+
+    # Use a custom/unknown op type to force opaque encoding
+    node = helper.make_node(
+        "CustomOp7Inputs",
+        [f"x{i}" for i in range(7)],
+        ["y"],
+    )
+    graph = helper.make_graph(
+        [node], "test", inputs_info, [Y], initializer=inits,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+    enc = GraphEncoder()
+    with caplog.at_level(logging.WARNING, logger="onnx_egglog.graph_encoder"):
+        result = enc.encode(model.graph)
+
+    # Should have logged a warning about dropped inputs
+    assert any("6" in msg or "7 inputs" in msg or "dropped" in msg.lower()
+               for msg in caplog.messages), (
+        f"Expected warning about dropped inputs, got: {caplog.messages}"
+    )
+    # Should still produce valid Opaque5 encoding
+    assert "Opaque5" in result.program
