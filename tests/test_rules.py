@@ -263,9 +263,54 @@ def test_layernorm_reversed_add_eps():
     assert "LayerNorm" in result
 
 
-# ------------------------------------------------------------------
-# GELU fusion tests
-# ------------------------------------------------------------------
+def test_layernorm_pow_exp_must_be_data():
+    """LayerNorm fusion must NOT fire when pow_exp is a computed value.
+
+    The Pow exponent must be a Weight or Constant (expected value=2).
+    A computed OnnxOp (e.g. Relu output) should not match.
+    """
+    facts = """
+    (let $x (Input "x"))
+    (let $gamma (Weight "gamma"))
+    (let $beta (Weight "beta"))
+    (let $pow_exp (Relu (Input "some_input")))
+    (let $eps (Weight "eps"))
+    (let $mean (ReduceMean $x (ICons -1 (INil)) 1))
+    (let $sub (Sub $x $mean))
+    (let $sq (Pow $sub $pow_exp))
+    (let $var (ReduceMean $sq (ICons -1 (INil)) 1))
+    (let $var_eps (Add $var $eps))
+    (let $std (Sqrt $var_eps))
+    (let $norm (Div $sub $std))
+    (let $scaled (Mul $norm $gamma))
+    (let $out (Add $scaled $beta))
+    """
+    result = _run_egglog(facts, "$out")
+    # Should NOT fuse into LayerNorm when pow_exp is a computed value
+    assert "LayerNorm" not in result
+    assert "Pow" in result
+
+
+def test_layernorm_pow_exp_constant():
+    """LayerNorm fusion should fire when pow_exp is a Constant."""
+    facts = """
+    (let $x (Input "x"))
+    (let $gamma (Weight "gamma"))
+    (let $beta (Weight "beta"))
+    (let $pow_exp (Constant "two"))
+    (let $eps (Weight "eps"))
+    (let $mean (ReduceMean $x (ICons -1 (INil)) 1))
+    (let $sub (Sub $x $mean))
+    (let $sq (Pow $sub $pow_exp))
+    (let $var (ReduceMean $sq (ICons -1 (INil)) 1))
+    (let $var_eps (Add $var $eps))
+    (let $std (Sqrt $var_eps))
+    (let $norm (Div $sub $std))
+    (let $scaled (Mul $norm $gamma))
+    (let $out (Add $scaled $beta))
+    """
+    result = _run_egglog(facts, "$out")
+    assert "LayerNorm" in result
 
 
 def test_gelu_fusion():
