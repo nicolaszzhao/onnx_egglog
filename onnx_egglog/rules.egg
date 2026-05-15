@@ -205,7 +205,7 @@
 ;; Pattern (reading bottom-up):
 ;;   mean    = ReduceMean(x, axes, kd)
 ;;   sub_x   = Sub(x, mean)              -- x reused
-;;   sq      = Pow(sub_x, pow_exp)
+;;   sq      = Pow(sub_x, pow_exp)        -- pow_exp must be a Weight or Constant (value=2)
 ;;   var     = ReduceMean(sq, axes, kd)   -- same axes & keepdims
 ;;   var_eps = Add(var, eps)
 ;;   std     = Sqrt(var_eps)
@@ -216,6 +216,13 @@
 ;; Uses (rule ...) instead of (rewrite ...) because sub_x appears in two
 ;; positions and we need to extract x from it via a :when-style query.
 ;; Cover both operand orderings for the final Mul and Add.
+;; Each pattern is duplicated for pow_exp as (Constant ...) vs (Weight ...).
+
+;; Helper: mark valid pow exponents so each structural variant needs only one rule.
+;; The encoder produces either (Constant name) or (Weight name) for the exponent.
+(function is-pow-exp (OnnxOp) OnnxOp :merge old)
+(rule ((= pe (Constant n))) ((set (is-pow-exp pe) pe)))
+(rule ((= pe (Weight n)))   ((set (is-pow-exp pe) pe)))
 
 ;; Mul(norm, gamma), Add(scaled, beta)
 (rule (
@@ -226,6 +233,7 @@
   (= var_eps (Add var eps))
   (= var (ReduceMean sq axes kd))
   (= sq (Pow sub_x pow_exp))
+  (is-pow-exp pow_exp)
   (= sub_x (Sub x mean))
   (= mean (ReduceMean x axes kd))
 ) (
@@ -241,6 +249,7 @@
   (= var_eps (Add var eps))
   (= var (ReduceMean sq axes kd))
   (= sq (Pow sub_x pow_exp))
+  (is-pow-exp pow_exp)
   (= sub_x (Sub x mean))
   (= mean (ReduceMean x axes kd))
 ) (
@@ -256,6 +265,7 @@
   (= var_eps (Add var eps))
   (= var (ReduceMean sq axes kd))
   (= sq (Pow sub_x pow_exp))
+  (is-pow-exp pow_exp)
   (= sub_x (Sub x mean))
   (= mean (ReduceMean x axes kd))
 ) (
@@ -271,6 +281,7 @@
   (= var_eps (Add var eps))
   (= var (ReduceMean sq axes kd))
   (= sq (Pow sub_x pow_exp))
+  (is-pow-exp pow_exp)
   (= sub_x (Sub x mean))
   (= mean (ReduceMean x axes kd))
 ) (
@@ -287,6 +298,7 @@
   (= var_eps (Add eps var))
   (= var (ReduceMean sq axes kd))
   (= sq (Pow sub_x pow_exp))
+  (is-pow-exp pow_exp)
   (= sub_x (Sub x mean))
   (= mean (ReduceMean x axes kd))
 ) (
@@ -302,6 +314,7 @@
   (= var_eps (Add eps var))
   (= var (ReduceMean sq axes kd))
   (= sq (Pow sub_x pow_exp))
+  (is-pow-exp pow_exp)
   (= sub_x (Sub x mean))
   (= mean (ReduceMean x axes kd))
 ) (
@@ -317,6 +330,7 @@
   (= var_eps (Add eps var))
   (= var (ReduceMean sq axes kd))
   (= sq (Pow sub_x pow_exp))
+  (is-pow-exp pow_exp)
   (= sub_x (Sub x mean))
   (= mean (ReduceMean x axes kd))
 ) (
@@ -332,6 +346,7 @@
   (= var_eps (Add eps var))
   (= var (ReduceMean sq axes kd))
   (= sq (Pow sub_x pow_exp))
+  (is-pow-exp pow_exp)
   (= sub_x (Sub x mean))
   (= mean (ReduceMean x axes kd))
 ) (
