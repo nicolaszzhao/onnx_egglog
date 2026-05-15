@@ -142,3 +142,31 @@ class TestIdentityElimination:
         out_orig = _run_inference(model, dummy)
         out_opt = _run_inference(optimized, dummy)
         np.testing.assert_allclose(out_orig, out_opt, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# _extract_shape tests
+# ---------------------------------------------------------------------------
+
+from onnx_egglog.optimizer import _extract_shape
+
+
+class TestExtractShape:
+    def test_scalar_shape_returns_empty_list(self):
+        """Rank-0 scalar tensors must return [] not None."""
+        vi = helper.make_tensor_value_info("scalar", TensorProto.FLOAT, [])
+        result = _extract_shape(vi)
+        assert result is not None, "Scalar shape should return [] not None"
+        assert result == []
+
+    def test_regular_shape(self):
+        vi = helper.make_tensor_value_info("t", TensorProto.FLOAT, [1, 3, 224, 224])
+        result = _extract_shape(vi)
+        assert result == [1, 3, 224, 224]
+
+    def test_no_tensor_type_returns_none(self):
+        """Non-tensor types should return None."""
+        from onnx import TypeProto
+        vi = onnx.helper.make_value_info("seq", TypeProto())
+        result = _extract_shape(vi)
+        assert result is None
