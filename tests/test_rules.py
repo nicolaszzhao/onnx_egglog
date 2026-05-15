@@ -166,6 +166,23 @@ def test_pad_conv_fusion():
     # The result should contain 1 1 1 1 for pads (positions 7-10 in Conv2d)
 
 
+def test_pad_maxpool_not_fused():
+    """Pad(0.0) + MaxPool must NOT fuse — semantics differ.
+
+    MaxPool pads with -infinity, but Pad(mode=constant, value=0.0) pads
+    with zeros. Fusing would change results when input values are negative.
+    """
+    facts = """
+    (let $x (Input "x"))
+    (let $padded (Pad2d $x 1 1 1 1 0 0.0))
+    (let $out (MaxPool2d $padded 3 3 1 1 0 0 0 0))
+    """
+    result = _run_egglog(facts, "$out")
+    # Pad2d should remain — fusion is disabled
+    assert "Pad2d" in result
+    assert "MaxPool2d" in result
+
+
 def test_no_rules_passthrough():
     """Ops without rules should remain unchanged."""
     facts = """
