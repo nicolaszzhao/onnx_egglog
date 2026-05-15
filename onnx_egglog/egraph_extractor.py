@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sys
 from collections import defaultdict, deque
 from typing import Any, Union
 
@@ -95,14 +94,9 @@ class EGraphExtractor:
         # Build SExprNode trees (DAG-shared via cache)
         sexpr_cache: dict[str, SExprAtom] = {}
         result: dict[str, SExprAtom] = {}
-        old_limit = sys.getrecursionlimit()
-        sys.setrecursionlimit(max(old_limit, 10000))
-        try:
-            for var, ec in output_eclasses.items():
-                tree = self._build_sexpr(ec, best_nid, sexpr_cache)
-                result[var] = tree
-        finally:
-            sys.setrecursionlimit(old_limit)
+        for var, ec in output_eclasses.items():
+            tree = self._build_sexpr(ec, best_nid, sexpr_cache)
+            result[var] = tree
 
         return result
 
@@ -192,49 +186,86 @@ class EGraphExtractor:
 
     def _build_sexpr(
         self,
-        eclass: str,
+        root_eclass: str,
         best_nid: dict[str, str],
         cache: dict[str, SExprAtom],
     ) -> SExprAtom:
-        """Build an SExprNode tree for the given e-class.
+        """Build an SExprNode tree for the given e-class (iterative).
+
+        Uses an explicit stack instead of recursion to avoid hitting
+        Python's recursion limit on deeply nested models.
 
         Caches by e-class ID so that shared subexpressions produce the
         same Python object reference (enabling ``id()``-based caching in
         the decoder).
         """
-        if eclass in cache:
-            return cache[eclass]
+        if root_eclass in cache:
+            return cache[root_eclass]
 
-        nid = best_nid.get(eclass)
-        if nid is None:
-            raise ValueError(f"No best node for e-class {eclass}")
+        # Stack entries: (eclass, phase)
+        #   phase=False → first visit: resolve primitives or push children
+        #   phase=True  → second visit: all children resolved, build node
+        stack: list[tuple[str, bool]] = [(root_eclass, False)]
 
-        node = self._nodes[nid]
-        op = node["op"]
-        ec_type = self._class_data.get(eclass, {}).get("type", "")
+        while stack:
+            eclass, building = stack[-1]
 
-        # Primitive types → return raw Python value
-        if ec_type == "i64":
-            val: SExprAtom = int(op)
-            cache[eclass] = val
-            return val
-        if ec_type == "f64":
-            val = float(op)
-            cache[eclass] = val
-            return val
-        if ec_type == "String":
-            # Serialized strings are quoted: '"hello"' → 'hello'
-            val = op.strip('"')
-            cache[eclass] = val
-            return val
+            if eclass in cache:
+                stack.pop()
+                continue
 
-        # Function node → SExprNode
-        children: list[SExprAtom] = []
-        for cid in node["children"]:
-            child_ec = self._nodes[cid]["eclass"]
-            child_val = self._build_sexpr(child_ec, best_nid, cache)
-            children.append(child_val)
+            nid = best_nid.get(eclass)
+            if nid is None:
+                raise ValueError(f"No best node for e-class {eclass}")
 
-        result = SExprNode(head=op, children=children)
-        cache[eclass] = result
-        return result
+            node = self._nodes[nid]
+            op = node["op"]
+            ec_type = self._class_data.get(eclass, {}).get("type", "")
+
+            # Primitive types → resolve immediately
+            if ec_type == "i64":
+                cache[eclass] = int(op)
+                stack.pop()
+                continue
+            if ec_type == "f64":
+                cache[eclass] = float(op)
+                stack.pop()
+                continue
+            if ec_type == "String":
+                cache[eclass] = op.strip('"')
+                stack.pop()
+                continue
+
+            if not building:
+                # First visit: check if all children are cached
+                all_ready = True
+                for cid in node["children"]:
+                    child_ec = self._nodes[cid]["eclass"]
+                    if child_ec not in cache:
+                        all_ready = False
+
+                if all_ready:
+                    # All children ready — build now
+                    children = [
+                        cache[self._nodes[cid]["eclass"]]
+                        for cid in node["children"]
+                    ]
+                    cache[eclass] = SExprNode(head=op, children=children)
+                    stack.pop()
+                else:
+                    # Mark for building on second visit, push unresolved children
+                    stack[-1] = (eclass, True)
+                    for cid in reversed(node["children"]):
+                        child_ec = self._nodes[cid]["eclass"]
+                        if child_ec not in cache:
+                            stack.append((child_ec, False))
+            else:
+                # Second visit: all children are now in cache
+                children = [
+                    cache[self._nodes[cid]["eclass"]]
+                    for cid in node["children"]
+                ]
+                cache[eclass] = SExprNode(head=op, children=children)
+                stack.pop()
+
+        return cache[root_eclass]
