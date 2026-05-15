@@ -353,9 +353,8 @@ def _print_summary(all_results: list[BenchmarkResult]) -> None:
                 if "baseline" not in subset:
                     continue
                 bl = subset["baseline"].latency_mean_ms
-                for cfg_name in ("standard", "egglog"):
-                    if cfg_name not in subset:
-                        continue
+                if "standard" not in subset or "egglog" not in subset:
+                    continue
                 std_pct = (bl - subset["standard"].latency_mean_ms) / bl * 100
                 egg_pct = (bl - subset["egglog"].latency_mean_ms) / bl * 100
                 std_nd = f"{subset['standard'].node_count - subset['baseline'].node_count:+d}"
