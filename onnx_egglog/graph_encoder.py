@@ -366,11 +366,8 @@ class GraphEncoder:
 
     # --- Pad ---
     def _enc_Pad(self, node: NodeProto, inputs: list[str]) -> str:
-        mode = _get_attr(node, "mode", "constant")
-        mode_int = {"constant": 0, "reflect": 1, "edge": 2}.get(mode, 0)
-        # Opset 11+: pads and constant_value are inputs
-        # We can only do full encoding for simple constant pads with known values
-        # Fall back to opaque for complex cases
+        # Opset 11+: pads and constant_value are inputs (not attributes).
+        # Always encode as opaque since pad values are dynamic inputs.
         return self._enc_opaque(node, inputs)
 
     # --- Gather ---
@@ -406,31 +403,28 @@ class GraphEncoder:
     def _enc_opaque(self, node: NodeProto, inputs: list[str]) -> str:
         attr_id = self._register_attrs(node)
         n = len(inputs)
+
         if n == 0:
-            return f"(OpaqueN \"{node.op_type}\" \"{attr_id}\")"
-        if n == 1:
-            return f"(Opaque1 \"{node.op_type}\" {inputs[0]} \"{attr_id}\")"
-        if n == 2:
-            return f"(Opaque2 \"{node.op_type}\" {inputs[0]} {inputs[1]} \"{attr_id}\")"
-        if n == 3:
-            return f"(Opaque3 \"{node.op_type}\" {inputs[0]} {inputs[1]} {inputs[2]} \"{attr_id}\")"
-        if n == 4:
-            return f"(Opaque4 \"{node.op_type}\" {inputs[0]} {inputs[1]} {inputs[2]} {inputs[3]} \"{attr_id}\")"
-        if n == 5:
-            return f"(Opaque5 \"{node.op_type}\" {inputs[0]} {inputs[1]} {inputs[2]} {inputs[3]} {inputs[4]} \"{attr_id}\")"
-        # For ops with 6+ inputs, encode first 5 and drop the rest.
-        # The decoder reconstructs dropped inputs from attr_table["_inputs"],
-        # but those use original ONNX names which may be stale if egglog
-        # rewrites upstream ops.  Emit a warning so this is not silent.
-        logger.warning(
-            "Op '%s' (%s) has %d inputs; only the first 5 are tracked by "
-            "egglog. Inputs %s will use original names in the decoded graph.",
-            node.name or node.op_type,
-            node.op_type,
-            n,
-            list(node.input[5:]),
-        )
-        return f"(Opaque5 \"{node.op_type}\" {inputs[0]} {inputs[1]} {inputs[2]} {inputs[3]} {inputs[4]} \"{attr_id}\")"
+            return f'(OpaqueN "{node.op_type}" "{attr_id}")'
+
+        if n > 5:
+            # For ops with 6+ inputs, encode first 5 and drop the rest.
+            # The decoder reconstructs dropped inputs from attr_table["_inputs"],
+            # but those use original ONNX names which may be stale if egglog
+            # rewrites upstream ops.  Emit a warning so this is not silent.
+            logger.warning(
+                "Op '%s' (%s) has %d inputs; only the first 5 are tracked by "
+                "egglog. Inputs %s will use original names in the decoded graph.",
+                node.name or node.op_type,
+                node.op_type,
+                n,
+                list(node.input[5:]),
+            )
+            n = 5
+
+        constructor = f"Opaque{n}"
+        args = [f'"{node.op_type}"'] + inputs[:n] + [f'"{attr_id}"']
+        return f"({constructor} {' '.join(args)})"
 
     def _register_attrs(self, node: NodeProto) -> str:
         """Store all attributes for a node under a unique ID."""
