@@ -170,9 +170,12 @@
   (Conv2d in w bias kH kW sH sW (+ ppT cpT) (+ ppL cpL) (+ ppB cpB) (+ ppR cpR) dH dW g))
 
 ;; --- Pad + MaxPool fusion ---
-(rewrite
-  (MaxPool2d (Pad2d in ppT ppL ppB ppR 0 0.0) kH kW sH sW cpT cpL cpB cpR)
-  (MaxPool2d in kH kW sH sW (+ ppT cpT) (+ ppL cpL) (+ ppB cpB) (+ ppR cpR)))
+;; DISABLED: MaxPool implicitly pads with -infinity, but Pad(mode=constant,
+;; value=0.0) pads with zeros.  Merging the two changes semantics when input
+;; values can be negative (zero-padded elements could win the max).
+;; (rewrite
+;;   (MaxPool2d (Pad2d in ppT ppL ppB ppR 0 0.0) kH kW sH sW cpT cpL cpB cpR)
+;;   (MaxPool2d in kH kW sH sW (+ ppT cpT) (+ ppL cpL) (+ ppB cpB) (+ ppR cpR)))
 
 ;; --- Log + Softmax → LogSoftmax ---
 ;; Numerically stable single-pass computation.
