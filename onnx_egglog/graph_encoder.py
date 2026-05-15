@@ -11,6 +11,7 @@ attributes for operators that use opaque encoding (Slice, Resize, etc.).
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -18,6 +19,8 @@ from typing import Any
 import numpy as np
 import onnx
 from onnx import NodeProto, GraphProto, TensorProto
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -415,8 +418,18 @@ class GraphEncoder:
             return f"(Opaque4 \"{node.op_type}\" {inputs[0]} {inputs[1]} {inputs[2]} {inputs[3]} \"{attr_id}\")"
         if n == 5:
             return f"(Opaque5 \"{node.op_type}\" {inputs[0]} {inputs[1]} {inputs[2]} {inputs[3]} {inputs[4]} \"{attr_id}\")"
-        # For ops with 6+ inputs, encode first 5 and drop the rest
-        # (very rare in practice; decoder can reconstruct from attr_table)
+        # For ops with 6+ inputs, encode first 5 and drop the rest.
+        # The decoder reconstructs dropped inputs from attr_table["_inputs"],
+        # but those use original ONNX names which may be stale if egglog
+        # rewrites upstream ops.  Emit a warning so this is not silent.
+        logger.warning(
+            "Op '%s' (%s) has %d inputs; only the first 5 are tracked by "
+            "egglog. Inputs %s will use original names in the decoded graph.",
+            node.name or node.op_type,
+            node.op_type,
+            n,
+            list(node.input[5:]),
+        )
         return f"(Opaque5 \"{node.op_type}\" {inputs[0]} {inputs[1]} {inputs[2]} {inputs[3]} {inputs[4]} \"{attr_id}\")"
 
     def _register_attrs(self, node: NodeProto) -> str:
