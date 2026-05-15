@@ -3,7 +3,7 @@ name = "onnx-egglog"
 description = "ONNX graph optimization via egglog equality saturation"
 version = "0.1.0"
 channels = ["conda-forge"]
-platforms = ["osx-arm64"]
+platforms = ["osx-arm64", "linux-64"]
 
 [dependencies]
 python = "3.12.*"
@@ -22,3 +22,23 @@ onnxruntime = ">=1.23,<1.24"
 test = "PYTHONPATH=. pytest tests/ -v"
 benchmark = "python benchmark/run_benchmark.py"
 download-models = "python benchmark/download_models.py"
+
+# --- CUDA feature (Linux NVIDIA GPU) ---
+# Usage: pixi run -e cuda benchmark -- --provider cuda
+[feature.cuda]
+platforms = ["linux-64"]
+channels = ["conda-forge", "nvidia"]
+
+[feature.cuda.dependencies]
+cuda-toolkit = ">=12.0"
+
+[feature.cuda.pypi-dependencies]
+onnxruntime-gpu = ">=1.23,<1.24"
+
+[feature.cuda.tasks]
+benchmark-cuda = "python benchmark/run_benchmark.py --provider cuda"
+benchmark-tensorrt = "python benchmark/run_benchmark.py --provider tensorrt"
+
+[environments]
+default = { features = [], solve-group = "default" }
+cuda = { features = ["cuda"], solve-group = "cuda", no-default-feature = false }

@@ -14,14 +14,18 @@ levels and execution providers:
     - ORT_ENABLE_ALL:   ORT extended optimizations (operator fusion, etc.)
 
   Execution providers:
-    - cpu:    CPUExecutionProvider only
-    - coreml: CoreMLExecutionProvider + CPU fallback (Apple Silicon GPU/ANE)
+    - cpu:      CPUExecutionProvider only
+    - coreml:   CoreMLExecutionProvider + CPU fallback (Apple Silicon GPU/ANE)
+    - cuda:     CUDAExecutionProvider + CPU fallback (NVIDIA GPU)
+    - tensorrt: TensorrtExecutionProvider + CUDA + CPU fallback (NVIDIA TensorRT)
 
 Usage::
 
     pixi run benchmark                              # CPU, all levels
     pixi run benchmark -- --provider coreml         # CoreML, all levels
-    pixi run benchmark -- --provider all             # CPU + CoreML
+    pixi run benchmark -- --provider cuda           # CUDA, all levels
+    pixi run benchmark -- --provider tensorrt       # TensorRT, all levels
+    pixi run benchmark -- --provider all            # All available providers
     pixi run benchmark -- --level ORT_ENABLE_ALL --provider all
 """
 
@@ -29,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import platform
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -50,12 +55,13 @@ from onnx_egglog import optimize as egglog_optimize
 MODEL_DIR = Path(__file__).parent / "models"
 RESULTS_DIR = Path(__file__).parent / "results"
 
-# Standard optimizer passes — try all, fall back to fuse+elimination subset
+# Standard optimizer passes -- try all, fall back to fuse+elimination subset
 _ALL_STD_PASSES = onnxoptimizer.get_available_passes()
 _SAFE_STD_PASSES = onnxoptimizer.get_fuse_and_elimination_passes()
 
-# Number of inference runs
+# Number of inference runs (GPU providers get extra warmup for context init)
 WARMUP_RUNS = 5
+WARMUP_RUNS_GPU = 10
 TIMED_RUNS = 50
 
 # ORT optimization levels to benchmark
@@ -69,7 +75,57 @@ ORT_LEVELS: dict[str, ort.GraphOptimizationLevel] = {
 PROVIDERS: dict[str, list[str]] = {
     "cpu": ["CPUExecutionProvider"],
     "coreml": ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+    "cuda": ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    "tensorrt": [
+        "TensorrtExecutionProvider",
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider",
+    ],
 }
+
+# Providers that use GPU (need extra warmup, unrestricted threads)
+_GPU_PROVIDERS = frozenset({"cuda", "tensorrt", "coreml"})
+
+# Provider name -> ORT EP name (for availability check)
+_PROVIDER_EP_MAP: dict[str, str] = {
+    "cpu": "CPUExecutionProvider",
+    "coreml": "CoreMLExecutionProvider",
+    "cuda": "CUDAExecutionProvider",
+    "tensorrt": "TensorrtExecutionProvider",
+}
+
+
+# ---------------------------------------------------------------------------
+# Platform detection
+# ---------------------------------------------------------------------------
+
+def _platform_info() -> str:
+    """Return a human-readable platform description."""
+    parts = [platform.system(), platform.machine()]
+    try:
+        # Try to get processor name (macOS/Linux)
+        import subprocess
+        if platform.system() == "Darwin":
+            result = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                parts.append(result.stdout.strip())
+        elif platform.system() == "Linux":
+            # Check for NVIDIA GPU
+            result = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                gpus = result.stdout.strip().split("\n")
+                parts.append(f"GPU: {gpus[0]}")
+                if len(gpus) > 1:
+                    parts.append(f"({len(gpus)} GPUs)")
+    except Exception:
+        pass
+    return " | ".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -86,7 +142,7 @@ class ModelConfig:
 @dataclass
 class BenchmarkResult:
     model: str
-    provider: str  # "cpu" | "coreml"
+    provider: str  # "cpu" | "coreml" | "cuda" | "tensorrt"
     ort_level: str
     config: str  # "baseline" | "standard" | "egglog"
     node_count: int
@@ -138,12 +194,20 @@ MODELS = [
 # Benchmark core
 # ---------------------------------------------------------------------------
 
-def _make_session_options(level: ort.GraphOptimizationLevel) -> ort.SessionOptions:
-    """Create ORT session options with the given optimization level."""
+def _make_session_options(
+    level: ort.GraphOptimizationLevel,
+    is_gpu: bool = False,
+) -> ort.SessionOptions:
+    """Create ORT session options with the given optimization level.
+
+    GPU providers use default thread counts (let ORT manage parallelism).
+    CPU-only restricts to 1 thread for reproducible single-core measurement.
+    """
     opts = ort.SessionOptions()
     opts.graph_optimization_level = level
-    opts.intra_op_num_threads = 1
-    opts.inter_op_num_threads = 1
+    if not is_gpu:
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
     return opts
 
 
@@ -170,6 +234,7 @@ def _make_session(
     model: onnx.ModelProto,
     level: ort.GraphOptimizationLevel,
     providers: list[str] | None = None,
+    is_gpu: bool = False,
 ) -> ort.InferenceSession:
     """Create an ORT session from a model proto."""
     if providers is None:
@@ -177,7 +242,7 @@ def _make_session(
     return ort.InferenceSession(
         model.SerializeToString(),
         providers=providers,
-        sess_options=_make_session_options(level),
+        sess_options=_make_session_options(level, is_gpu=is_gpu),
     )
 
 
@@ -217,6 +282,9 @@ def benchmark_model(
     if providers is None:
         providers = ["CPUExecutionProvider"]
     prov_label = provider_name.upper()
+    is_gpu = provider_name in _GPU_PROVIDERS
+    warmup = WARMUP_RUNS_GPU if is_gpu else WARMUP_RUNS
+
     print(f"\n{'='*70}")
     print(f"  {cfg.name}  |  {ort_level_name}  |  {prov_label}")
     print(f"{'='*70}")
@@ -233,9 +301,9 @@ def benchmark_model(
     def _record(config: str, model_proto: onnx.ModelProto, opt_time: float,
                 ref_out: list[np.ndarray] | None = None) -> list[np.ndarray]:
         nc = len(model_proto.graph.node)
-        sess = _make_session(model_proto, ort_level, providers)
+        sess = _make_session(model_proto, ort_level, providers, is_gpu=is_gpu)
         outputs = sess.run(None, inputs)
-        latencies = _measure_latency(sess, inputs)
+        latencies = _measure_latency(sess, inputs, warmup=warmup)
 
         err = 0.0 if ref_out is None else _max_error(ref_out, outputs)
         delta = f" ({n_nodes - nc:+d})" if config != "baseline" else ""
@@ -378,7 +446,7 @@ def _parse_args() -> argparse.Namespace:
         "--provider",
         choices=list(PROVIDERS.keys()) + ["all"],
         default="cpu",
-        help="Execution provider: cpu, coreml, or all (default: cpu)",
+        help="Execution provider: cpu, coreml, cuda, tensorrt, or all (default: cpu)",
     )
     return parser.parse_args()
 
@@ -387,24 +455,35 @@ def main() -> None:
     args = _parse_args()
 
     levels = ORT_LEVELS if args.level == "all" else {args.level: ORT_LEVELS[args.level]}
-    provs = PROVIDERS if args.provider == "all" else {args.provider: PROVIDERS[args.provider]}
+    provs = dict(PROVIDERS) if args.provider == "all" else {args.provider: PROVIDERS[args.provider]}
 
-    # Check CoreML availability
+    # Check provider availability and remove unavailable ones
     available = ort.get_available_providers()
-    if "coreml" in provs and "CoreMLExecutionProvider" not in available:
-        print("WARNING: CoreMLExecutionProvider not available, skipping CoreML benchmarks")
-        provs.pop("coreml", None)
-        if not provs:
-            print("ERROR: No execution providers available")
-            sys.exit(1)
+    unavailable: list[str] = []
+    for prov_name in list(provs.keys()):
+        ep_name = _PROVIDER_EP_MAP.get(prov_name, "")
+        if ep_name and ep_name not in available:
+            unavailable.append(prov_name)
+            provs.pop(prov_name)
+
+    if unavailable:
+        print(
+            f"WARNING: Skipping unavailable providers: {', '.join(p.upper() for p in unavailable)}"
+        )
+        print(f"  Available ORT providers: {available}")
+
+    if not provs:
+        print("ERROR: No execution providers available")
+        sys.exit(1)
 
     prov_names = ", ".join(p.upper() for p in provs)
+    plat = _platform_info()
     print("=" * 70)
     print("  ONNX Egglog Benchmark -- 3-Way Comparison")
-    print(f"  Target: MacBook M4 Pro 48GB")
+    print(f"  Platform: {plat}")
     print(f"  Providers: {prov_names}")
     print(f"  ORT levels: {', '.join(levels)}")
-    print(f"  Warmup: {WARMUP_RUNS} runs, Timed: {TIMED_RUNS} runs")
+    print(f"  Warmup: {WARMUP_RUNS} (CPU) / {WARMUP_RUNS_GPU} (GPU) runs, Timed: {TIMED_RUNS} runs")
     print("=" * 70)
 
     # Verify models exist
