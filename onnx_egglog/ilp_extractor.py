@@ -557,47 +557,84 @@ class ILPExtractor:
 
     def _build_sexpr(
         self,
-        ec: str,
+        root_ec: str,
         best_node: dict[str, str],
         cache: dict[str, SExprAtom],
     ) -> SExprAtom:
-        """Build SExprNode tree from extraction solution.
+        """Build SExprNode tree from extraction solution (iterative).
+
+        Uses an explicit stack instead of recursion to avoid hitting
+        Python's recursion limit on deeply nested models.
 
         Caches by e-class for DAG sharing (same Python object ``id()``
         for shared subexpressions).
         """
-        if ec in cache:
-            return cache[ec]
+        if root_ec in cache:
+            return cache[root_ec]
 
-        nid = best_node.get(ec)
-        if nid is None:
-            raise RuntimeError(f"No node selected for e-class {ec}")
+        # Stack entries: (eclass, phase)
+        #   phase=False → first visit: resolve primitives or push children
+        #   phase=True  → second visit: all children resolved, build node
+        stack: list[tuple[str, bool]] = [(root_ec, False)]
 
-        node = self._nodes[nid]
-        cd = self._class_data.get(ec, {})
-        tp = cd.get("type", "")
+        while stack:
+            ec, building = stack[-1]
 
-        # Primitive types → raw Python value
-        if tp == "i64":
-            val: SExprAtom = int(node["op"])
-            cache[ec] = val
-            return val
-        if tp == "f64":
-            val = float(node["op"])
-            cache[ec] = val
-            return val
-        if tp == "String":
-            raw = node["op"]
-            val = raw.strip('"') if raw.startswith('"') else raw
-            cache[ec] = val
-            return val
+            if ec in cache:
+                stack.pop()
+                continue
 
-        # Function node → SExprNode
-        children: list[SExprAtom] = []
-        for child_nid in node.get("children", []):
-            child_ec = self._nodes[child_nid]["eclass"]
-            children.append(self._build_sexpr(child_ec, best_node, cache))
+            nid = best_node.get(ec)
+            if nid is None:
+                raise RuntimeError(f"No node selected for e-class {ec}")
 
-        result = SExprNode(head=node["op"], children=children)
-        cache[ec] = result
-        return result
+            node = self._nodes[nid]
+            cd = self._class_data.get(ec, {})
+            tp = cd.get("type", "")
+
+            # Primitive types → resolve immediately
+            if tp == "i64":
+                cache[ec] = int(node["op"])
+                stack.pop()
+                continue
+            if tp == "f64":
+                cache[ec] = float(node["op"])
+                stack.pop()
+                continue
+            if tp == "String":
+                raw = node["op"]
+                cache[ec] = raw.strip('"') if raw.startswith('"') else raw
+                stack.pop()
+                continue
+
+            if not building:
+                # First visit: check if all children are cached
+                all_ready = True
+                for child_nid in node.get("children", []):
+                    child_ec = self._nodes[child_nid]["eclass"]
+                    if child_ec not in cache:
+                        all_ready = False
+
+                if all_ready:
+                    children = [
+                        cache[self._nodes[cid]["eclass"]]
+                        for cid in node.get("children", [])
+                    ]
+                    cache[ec] = SExprNode(head=node["op"], children=children)
+                    stack.pop()
+                else:
+                    stack[-1] = (ec, True)
+                    for child_nid in reversed(node.get("children", [])):
+                        child_ec = self._nodes[child_nid]["eclass"]
+                        if child_ec not in cache:
+                            stack.append((child_ec, False))
+            else:
+                # Second visit: all children are now in cache
+                children = [
+                    cache[self._nodes[cid]["eclass"]]
+                    for cid in node.get("children", [])
+                ]
+                cache[ec] = SExprNode(head=node["op"], children=children)
+                stack.pop()
+
+        return cache[root_ec]
