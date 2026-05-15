@@ -180,12 +180,20 @@
 
 ;; --- Add bias into Conv ---
 ;; Conv(NoBias) + Add(bias) → Conv(bias)  (both operand orders)
+;; Guard: bias must be a Weight or Constant (not an arbitrary computation
+;; such as a skip connection), since Conv bias must be a 1-D tensor [C_out].
 (rewrite
-  (Add (Conv2d in w (NoBias) kH kW sH sW pT pL pB pR dH dW g) bias)
-  (Conv2d in w bias kH kW sH sW pT pL pB pR dH dW g))
+  (Add (Conv2d in w (NoBias) kH kW sH sW pT pL pB pR dH dW g) (Weight bname))
+  (Conv2d in w (Weight bname) kH kW sH sW pT pL pB pR dH dW g))
 (rewrite
-  (Add bias (Conv2d in w (NoBias) kH kW sH sW pT pL pB pR dH dW g))
-  (Conv2d in w bias kH kW sH sW pT pL pB pR dH dW g))
+  (Add (Weight bname) (Conv2d in w (NoBias) kH kW sH sW pT pL pB pR dH dW g))
+  (Conv2d in w (Weight bname) kH kW sH sW pT pL pB pR dH dW g))
+(rewrite
+  (Add (Conv2d in w (NoBias) kH kW sH sW pT pL pB pR dH dW g) (Constant bname))
+  (Conv2d in w (Constant bname) kH kW sH sW pT pL pB pR dH dW g))
+(rewrite
+  (Add (Constant bname) (Conv2d in w (NoBias) kH kW sH sW pT pL pB pR dH dW g))
+  (Conv2d in w (Constant bname) kH kW sH sW pT pL pB pR dH dW g))
 
 ;; --- LayerNorm fusion ---
 ;; Fuses the 9-op decomposition: ReduceMean→Sub→Pow→ReduceMean→Add→Sqrt→Div→Mul→Add
