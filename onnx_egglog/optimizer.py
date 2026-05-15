@@ -254,7 +254,7 @@ def _extract_shape(vi: ValueInfoProto) -> list[int] | None:
             shape.append(dim.dim_value)
         else:
             shape.append(-1)  # dynamic or symbolic dim
-    return shape if shape else None
+    return shape
 
 
 def _collect_shape_info(model: ModelProto) -> dict[str, list[int]]:
