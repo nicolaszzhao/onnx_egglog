@@ -209,6 +209,9 @@ class GraphDecoder:
         )
         if current_opset >= 13:
             self._upgrade_squeeze_unsqueeze(new_model, current_opset)
+        # ReduceMean: axes moved from attribute to input at opset 18.
+        if current_opset >= 18:
+            self._upgrade_reduce_mean(new_model)
 
         return new_model
 
@@ -276,6 +279,46 @@ class GraphDecoder:
 
                 # Remove the split attribute
                 node.attribute.remove(split_attr)
+
+    def _upgrade_reduce_mean(self, model: ModelProto) -> None:
+        """Convert ReduceMean from attribute-based axes to input-based for
+        opset >= 18 compatibility.
+
+        ReduceMean: axes moved from attribute to input at opset 18.
+        Modifies the model graph in-place.
+        """
+        for node in model.graph.node:
+            if node.op_type != "ReduceMean":
+                continue
+            # Only convert if node has axes as attribute
+            axes_attr = None
+            for attr in node.attribute:
+                if attr.name == "axes":
+                    axes_attr = attr
+                    break
+            if axes_attr is None:
+                continue
+            # If already has axes as input (2nd input), skip
+            if len(node.input) >= 2 and node.input[1] != "":
+                continue
+
+            # Create axes tensor as initializer
+            axes_vals = list(axes_attr.ints)
+            axes_name = f"{node.output[0]}_axes"
+            axes_tensor = numpy_helper.from_array(
+                np.array(axes_vals, dtype=np.int64), name=axes_name
+            )
+            model.graph.initializer.append(axes_tensor)
+
+            # Add axes as second input
+            # ReduceMean signature at opset 18: ReduceMean(data, axes)
+            if len(node.input) < 2:
+                node.input.append(axes_name)
+            else:
+                node.input[1] = axes_name
+
+            # Remove the axes attribute
+            node.attribute.remove(axes_attr)
 
     def _materialize_constant(self, name: str) -> None:
         """If *name* is produced by a Constant node in the original model,

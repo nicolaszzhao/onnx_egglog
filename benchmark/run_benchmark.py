@@ -448,6 +448,13 @@ def _parse_args() -> argparse.Namespace:
         default="cpu",
         help="Execution provider: cpu, coreml, cuda, tensorrt, or all (default: cpu)",
     )
+    model_names = [m.name for m in MODELS]
+    parser.add_argument(
+        "--model",
+        choices=model_names + ["all"],
+        default="all",
+        help=f"Model to benchmark: {', '.join(model_names)}, or all (default: all)",
+    )
     return parser.parse_args()
 
 
@@ -456,6 +463,7 @@ def main() -> None:
 
     levels = ORT_LEVELS if args.level == "all" else {args.level: ORT_LEVELS[args.level]}
     provs = dict(PROVIDERS) if args.provider == "all" else {args.provider: PROVIDERS[args.provider]}
+    models = MODELS if args.model == "all" else [m for m in MODELS if m.name == args.model]
 
     # Check provider availability and remove unavailable ones
     available = ort.get_available_providers()
@@ -477,17 +485,19 @@ def main() -> None:
         sys.exit(1)
 
     prov_names = ", ".join(p.upper() for p in provs)
+    model_names_str = ", ".join(m.name for m in models)
     plat = _platform_info()
     print("=" * 70)
     print("  ONNX Egglog Benchmark -- 3-Way Comparison")
     print(f"  Platform: {plat}")
     print(f"  Providers: {prov_names}")
+    print(f"  Models: {model_names_str}")
     print(f"  ORT levels: {', '.join(levels)}")
     print(f"  Warmup: {WARMUP_RUNS} (CPU) / {WARMUP_RUNS_GPU} (GPU) runs, Timed: {TIMED_RUNS} runs")
     print("=" * 70)
 
     # Verify models exist
-    for cfg in MODELS:
+    for cfg in models:
         if not cfg.path.exists():
             print(f"\nERROR: Model not found: {cfg.path}")
             print("Run: pixi run download-models")
@@ -512,7 +522,7 @@ def main() -> None:
             print(f"\n\n{'#'*70}")
             print(f"  ORT Level: {level_name}  |  Provider: {prov_name.upper()}")
             print(f"{'#'*70}")
-            for cfg in MODELS:
+            for cfg in models:
                 # Get CPU baseline for error reference (if available)
                 cpu_ref = None
                 if prov_name != "cpu":

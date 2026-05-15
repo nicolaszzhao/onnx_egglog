@@ -161,3 +161,50 @@ def test_decode_intlist_transpose():
     assert node.op_type == "Transpose"
     perm_attr = [a for a in node.attribute if a.name == "perm"][0]
     assert list(perm_attr.ints) == [0, 2, 3, 1]
+
+
+def test_upgrade_reduce_mean_opset18():
+    """ReduceMean axes attribute must be converted to input at opset >= 18."""
+    # Create a model at opset 11 with ReduceMean (axes as attribute)
+    X = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 10, 768])
+    Y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 10, 1])
+
+    rm_node = helper.make_node("ReduceMean", ["X"], ["Y"], axes=[-1], keepdims=1)
+    graph = helper.make_graph([rm_node], "test_rm", [X], [Y])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+
+    # Decode with a Gelu S-expression to force opset bump to 20
+    decoder = GraphDecoder(original_model=model)
+    # Use a simple Gelu decode to trigger _uses_gelu flag
+    sexpr = '(Gelu (Input "X"))'
+    result = decoder.decode({"Y": sexpr})
+
+    # The opset should be bumped to 20
+    opset = max(
+        oi.version for oi in result.opset_import
+        if oi.domain == "" or oi.domain == "ai.onnx"
+    )
+    assert opset >= 20
+
+    # The ReduceMean from original model won't be in the decoded graph
+    # (it was replaced by Gelu). But let's test _upgrade_reduce_mean directly.
+    # Create a model at opset 20 with attribute-style ReduceMean
+    rm_node2 = helper.make_node("ReduceMean", ["X"], ["Y"], axes=[-1], keepdims=1)
+    graph2 = helper.make_graph([rm_node2], "test_rm2", [X], [Y])
+    model2 = helper.make_model(graph2, opset_imports=[helper.make_opsetid("", 20)])
+
+    # Apply upgrade directly
+    decoder2 = GraphDecoder(original_model=model2)
+    decoder2._upgrade_reduce_mean(model2)
+
+    node = model2.graph.node[0]
+    # axes attribute should be removed
+    assert not any(a.name == "axes" for a in node.attribute)
+    # axes should now be a second input
+    assert len(node.input) == 2
+    assert node.input[1] != ""
+    # The initializer should contain the axes values
+    axes_init = [i for i in model2.graph.initializer if i.name == node.input[1]]
+    assert len(axes_init) == 1
+    axes_vals = numpy_helper.to_array(axes_init[0])
+    assert list(axes_vals) == [-1]

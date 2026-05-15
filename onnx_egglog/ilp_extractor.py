@@ -36,6 +36,14 @@ logger = logging.getLogger(__name__)
 
 _PRIM_TYPES = frozenset({"i64", "f64", "String"})
 
+# Helper function nodes introduced by commutativity and guard rules.
+# These are lookup tables, not real operators.  They must be excluded from
+# ILP selection because:
+#   1. They can create self-referential edges (is-pow-exp(pe) = pe).
+#   2. The decoder doesn't know how to handle them.
+#   3. They have no meaningful cost (they're just equality witnesses).
+_HELPER_FN_OPS = frozenset({"comm-add", "comm-mul", "is-pow-exp"})
+
 # ---------------------------------------------------------------------------
 # Cost model configuration
 # ---------------------------------------------------------------------------
@@ -126,11 +134,12 @@ class ILPExtractor:
         self._nodes: dict[str, dict] = egraph_json["nodes"]
         self._class_data: dict[str, dict] = egraph_json.get("class_data", {})
 
-        # eclass → list of non-subsumed node IDs
+        # eclass → list of non-subsumed node IDs (excluding helper functions)
         self._ec_nodes: dict[str, list[str]] = defaultdict(list)
         for nid, node in self._nodes.items():
             if not node.get("subsumed", False):
-                self._ec_nodes[node["eclass"]].append(nid)
+                if node.get("op", "") not in _HELPER_FN_OPS:
+                    self._ec_nodes[node["eclass"]].append(nid)
 
         # let-variable → eclass  (handles merged comma-separated names)
         self._let_map: dict[str, str] = {}
