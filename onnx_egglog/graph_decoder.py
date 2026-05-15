@@ -19,6 +19,7 @@ Also handles:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -125,6 +126,11 @@ class GraphDecoder:
         self._decoded_cache = {}
         self._uses_layernorm = False
         self._uses_gelu = False
+
+        # Build initializer lookup index for O(1) tensor access
+        self._init_index: dict[str, int] = {}
+        for i, init in enumerate(self.original_model.graph.initializer):
+            self._init_index[init.name] = i
 
     def _build_model(self, output_map: dict[str, str]) -> ModelProto:
         """Build the ONNX ModelProto from decoded nodes and output mapping."""
@@ -711,45 +717,23 @@ class GraphDecoder:
     # Opaque decoders
     # ------------------------------------------------------------------
 
-    def _dec_Opaque1(self, tree: SExprNode) -> str:
-        op_type = tree.children[0]
-        input_val = self._decode_node(tree.children[1])
-        attr_id = tree.children[2]
-        return self._rebuild_opaque(op_type, [input_val], attr_id)
+    def _dec_opaque_generic(self, tree: SExprNode) -> str:
+        """Unified decoder for Opaque1-5 and OpaqueN constructors.
 
-    def _dec_Opaque2(self, tree: SExprNode) -> str:
+        Layout: (OpaqueK op_type input1 ... inputK attr_id)
+        OpaqueN has no inputs: (OpaqueN op_type attr_id)
+        """
         op_type = tree.children[0]
-        in1 = self._decode_node(tree.children[1])
-        in2 = self._decode_node(tree.children[2])
-        attr_id = tree.children[3]
-        return self._rebuild_opaque(op_type, [in1, in2], attr_id)
+        attr_id = tree.children[-1]
+        inputs = [self._decode_node(c) for c in tree.children[1:-1]]
+        return self._rebuild_opaque(op_type, inputs, attr_id)
 
-    def _dec_Opaque3(self, tree: SExprNode) -> str:
-        op_type = tree.children[0]
-        in1 = self._decode_node(tree.children[1])
-        in2 = self._decode_node(tree.children[2])
-        in3 = self._decode_node(tree.children[3])
-        attr_id = tree.children[4]
-        return self._rebuild_opaque(op_type, [in1, in2, in3], attr_id)
-
-    def _dec_Opaque4(self, tree: SExprNode) -> str:
-        op_type = tree.children[0]
-        in1 = self._decode_node(tree.children[1])
-        in2 = self._decode_node(tree.children[2])
-        in3 = self._decode_node(tree.children[3])
-        in4 = self._decode_node(tree.children[4])
-        attr_id = tree.children[5]
-        return self._rebuild_opaque(op_type, [in1, in2, in3, in4], attr_id)
-
-    def _dec_Opaque5(self, tree: SExprNode) -> str:
-        op_type = tree.children[0]
-        in1 = self._decode_node(tree.children[1])
-        in2 = self._decode_node(tree.children[2])
-        in3 = self._decode_node(tree.children[3])
-        in4 = self._decode_node(tree.children[4])
-        in5 = self._decode_node(tree.children[5])
-        attr_id = tree.children[6]
-        return self._rebuild_opaque(op_type, [in1, in2, in3, in4, in5], attr_id)
+    # Register the same handler for all opaque variants
+    _dec_Opaque1 = _dec_opaque_generic
+    _dec_Opaque2 = _dec_opaque_generic
+    _dec_Opaque3 = _dec_opaque_generic
+    _dec_Opaque4 = _dec_opaque_generic
+    _dec_Opaque5 = _dec_opaque_generic
 
     def _dec_OpaqueN(self, tree: SExprNode) -> str:
         op_type = tree.children[0]
@@ -768,7 +752,6 @@ class GraphDecoder:
         (e.g. Resize's ``roi=''``), using the ``_inputs`` field from the
         attribute table to determine their original positions.
         """
-        import re
         m = re.match(r"^(.+)_out(\d+)$", op_type)
         if m:
             real_op = m.group(1)
@@ -1017,9 +1000,9 @@ class GraphDecoder:
 
     def _get_tensor(self, name: str) -> np.ndarray:
         """Look up a named tensor from the original model's initializers."""
-        for init in self.original_model.graph.initializer:
-            if init.name == name:
-                return numpy_helper.to_array(init)
+        idx = self._init_index.get(name)
+        if idx is not None:
+            return numpy_helper.to_array(self.original_model.graph.initializer[idx])
         raise ValueError(f"Initializer '{name}' not found in original model")
 
     @staticmethod
