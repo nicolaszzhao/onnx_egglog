@@ -1,13 +1,13 @@
-"""Tests for the EGraphExtractor iterative _build_sexpr."""
+"""Tests for the ILPExtractor iterative _build_sexpr and DAG sharing."""
 
-from onnx_egglog.egraph_extractor import EGraphExtractor
+from onnx_egglog.ilp_extractor import ILPExtractor
 from onnx_egglog.sexpr_parser import SExprNode
 
 
 def _make_chain_egraph(depth: int) -> dict:
     """Build a synthetic serialized e-graph with a linear chain of `depth` nodes.
 
-    Creates: Input("x") → Relu → Relu → ... → Relu (depth times)
+    Creates: Input("x") -> Relu -> Relu -> ... -> Relu (depth times)
     Each node is in its own e-class.
     """
     nodes = {}
@@ -53,7 +53,7 @@ def _make_chain_egraph(depth: int) -> dict:
 def test_build_sexpr_iterative_simple():
     """Basic extraction produces correct SExprNode tree."""
     data = _make_chain_egraph(3)
-    ext = EGraphExtractor(data)
+    ext = ILPExtractor(data)
     result = ext.extract(["$out"])
 
     tree = result["$out"]
@@ -78,7 +78,7 @@ def test_build_sexpr_deep_chain_no_recursion_error():
     """
     depth = 2000  # well beyond default recursion limit of 1000
     data = _make_chain_egraph(depth)
-    ext = EGraphExtractor(data)
+    ext = ILPExtractor(data)
 
     # Should NOT raise RecursionError
     result = ext.extract(["$out"])
@@ -112,12 +112,12 @@ def test_build_sexpr_dag_sharing():
         "ec_add": {"type": "OnnxOp", "let": "$out"},
     }
     data = {"nodes": nodes, "class_data": class_data}
-    ext = EGraphExtractor(data)
+    ext = ILPExtractor(data)
     result = ext.extract(["$out"])
 
     tree = result["$out"]
     assert tree.head == "Add"
     # Both children's Input subtrees should be the same object (DAG sharing)
-    input1 = tree.children[0].children[0]  # Add → Relu → Input
-    input2 = tree.children[1].children[0]  # Add → Relu → Input
+    input1 = tree.children[0].children[0]  # Add -> Relu -> Input
+    input2 = tree.children[1].children[0]  # Add -> Relu -> Input
     assert input1 is input2, "Shared subexpressions should be the same Python object"

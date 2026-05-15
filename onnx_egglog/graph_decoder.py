@@ -4,11 +4,10 @@ Converts an extracted term (from egglog's extractor) back into a valid ONNX
 GraphProto.  Supports two input modes:
 
  1. **S-expression strings** (for testing): ``decode({"out": "(Relu ...)"})``
- 2. **Termdag references** (for production): ``decode_termdags({"out": (td, tid)})``
+ 2. **Pre-built SExprNode trees** (production): ``decode_sexprs({"out": tree})``
 
-Mode 2 traverses the egglog termdag as a DAG (not a tree), which avoids the
-exponential blowup that ``termdag.to_string()`` causes on models with shared
-subexpressions (skip connections, multi-head detection, etc.).
+Mode 2 receives trees built by ``ILPExtractor`` from a serialised e-graph,
+with shared object references preserving DAG structure.
 
 Also handles:
  - Materialisation of fused operators (FusedConvBN → single Conv with
@@ -113,72 +112,6 @@ class GraphDecoder:
             return self._build_model(output_map)
         finally:
             sys.setrecursionlimit(old_limit)
-
-    def decode_termdags(
-        self, extracted: dict[str, tuple[Any, int]]
-    ) -> ModelProto:
-        """Build an optimised ONNX model from egglog termdag references.
-
-        Converts each termdag to an ``SExprNode`` tree (with DAG-preserving
-        caching by node ID) and then decodes via the standard S-expression
-        path.  This avoids the exponential blowup of ``termdag.to_string()``
-        while reusing all existing ``_dec_*`` methods and ``_intlist_to_list``.
-
-        Args:
-            extracted: mapping from output-name → (termdag, term_id).
-
-        Returns:
-            New ONNX ModelProto with the optimised graph.
-        """
-        self._reset()
-
-        output_map: dict[str, str] = {}
-        for orig_name, (termdag, term_id) in extracted.items():
-            tree = self._termdag_to_sexpr(termdag, term_id, {})
-            val_name = self._decode_node(tree)
-            output_map[orig_name] = val_name
-
-        return self._build_model(output_map)
-
-    # =====================================================================
-    # Termdag → SExprNode conversion (DAG traversal with caching)
-    # =====================================================================
-
-    def _termdag_to_sexpr(
-        self, td: Any, node_id: int, cache: dict[int, SExprAtom]
-    ) -> SExprAtom:
-        """Convert a termdag node to an SExprNode tree, caching by node_id.
-
-        Shared DAG nodes map to the *same* ``SExprNode`` object, so
-        ``_decode_node`` (which caches on ``id(tree)``) will automatically
-        preserve sharing and avoid redundant work.
-
-        egglog wraps literal values as ``String(...)``, ``Int(...)``,
-        ``Float(...)`` with a ``.value`` attribute — we unwrap them here.
-        """
-        if node_id in cache:
-            return cache[node_id]
-
-        node = td.get(node_id)
-        node_type = type(node).__name__
-
-        if node_type == "TermLit":
-            val = node.value
-            if hasattr(val, "value"):
-                val = val.value  # String→str, Int→int, Float→float
-            cache[node_id] = val
-            return val
-
-        if node_type == "TermApp":
-            children = [
-                self._termdag_to_sexpr(td, arg_id, cache)
-                for arg_id in node.args
-            ]
-            result = SExprNode(head=node.name, children=children)
-            cache[node_id] = result
-            return result
-
-        raise ValueError(f"Unknown termdag node type: {node_type}")
 
     # =====================================================================
     # Internal helpers
