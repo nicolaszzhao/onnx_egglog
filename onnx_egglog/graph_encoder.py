@@ -101,6 +101,7 @@ class GraphEncoder:
 
     attr_table: dict[str, dict[str, Any]] = field(default_factory=dict)
     _attr_counter: int = 0
+    _pending_split3: tuple | None = None
 
     def encode(self, graph: GraphProto) -> EncoderResult:
         lines: list[str] = []
@@ -130,7 +131,22 @@ class GraphEncoder:
 
         # --- Nodes (topological order assumed by ONNX spec) ---
         for node in graph.node:
+            self._pending_split3 = None
             expr = self._encode_node(node, value_map)
+
+            # Handle Split3 special case (3-output split encoded natively)
+            if expr is None and self._pending_split3 is not None:
+                data, sizes, axis = self._pending_split3
+                for i, output_name in enumerate(node.output):
+                    if not output_name:
+                        continue
+                    var = _sanitize(output_name)
+                    lines.append(
+                        f"(let {var} (Split3_{i} {data} {sizes} {axis}))"
+                    )
+                    value_map[output_name] = var
+                continue
+
             # Assign each output to a variable
             for i, output_name in enumerate(node.output):
                 if not output_name:
@@ -390,11 +406,44 @@ class GraphEncoder:
     def _enc_Shape(self, _node: NodeProto, inputs: list[str]) -> str:
         return f"(ShapeOf {inputs[0]})"
 
+    # --- LayerNormalization ---
+    def _enc_LayerNormalization(self, node: NodeProto, inputs: list[str]) -> str:
+        eps = _get_attr(node, "epsilon", 1e-5)
+        axis = _get_attr(node, "axis", -1)
+        # inputs: X, Scale, Bias (optional)
+        x = inputs[0]
+        scale = inputs[1] if len(inputs) > 1 else "(NoBias)"
+        bias = inputs[2] if len(inputs) > 2 else "(NoBias)"
+        return f"(LayerNorm3 {x} {scale} {bias} {eps} {axis})"
+
     # --- Constant ---
     def _enc_Constant(self, node: NodeProto, inputs: list[str]) -> str:
         # Use the output name as identifier
         name = node.output[0] if node.output else "const"
         return f'(Constant "{name}")'
+
+    # --- Where (conditional select) ---
+    def _enc_Where(self, _node: NodeProto, inputs: list[str]) -> str:
+        return f"(Where3 {inputs[0]} {inputs[1]} {inputs[2]})"
+
+    # --- Split (3 outputs on fixed axis) ---
+    def _enc_Split(self, node: NodeProto, inputs: list[str]) -> str | None:
+        """Encode Split with 3 outputs as Split3_0/1/2 constructors.
+
+        Returns None to signal the caller to use custom multi-output handling.
+        For splits with != 3 outputs, falls back to opaque encoding.
+        """
+        if len(node.output) != 3:
+            return self._enc_opaque(node, inputs)
+        axis = _get_attr(node, "axis", 0)
+        # inputs[0] = data, inputs[1] = split sizes (optional in older opsets)
+        data = inputs[0]
+        sizes = inputs[1] if len(inputs) > 1 else '(Constant "no_split_sizes")'
+        # Return a special marker that the caller will handle
+        # We need to produce 3 expressions, one per output.
+        # Use _SPLIT3_MARKER to communicate this to _encode_node caller.
+        self._pending_split3 = (data, sizes, axis)
+        return None  # Signal: caller handles multi-output
 
     # ------------------------------------------------------------------
     # Opaque fallback

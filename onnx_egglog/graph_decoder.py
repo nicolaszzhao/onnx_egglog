@@ -126,6 +126,7 @@ class GraphDecoder:
         self._decoded_cache = {}
         self._uses_layernorm = False
         self._uses_gelu = False
+        self._uses_ms_domain = False
 
         # Build initializer lookup index for O(1) tensor access
         self._init_index: dict[str, int] = {}
@@ -199,6 +200,17 @@ class GraphDecoder:
                 if oi.domain == "" or oi.domain == "ai.onnx":
                     if oi.version < min_opset:
                         oi.version = min_opset
+
+        # Add com.microsoft domain if contrib ops are used
+        if self._uses_ms_domain:
+            has_ms = any(
+                oi.domain == "com.microsoft"
+                for oi in new_model.opset_import
+            )
+            if not has_ms:
+                ms_oi = new_model.opset_import.add()
+                ms_oi.domain = "com.microsoft"
+                ms_oi.version = 1
 
         # If opset >= 13, convert attribute-based Squeeze/Unsqueeze to
         # input-based form (opset 13 changed axes from attribute to input).
@@ -924,6 +936,221 @@ class GraphDecoder:
         self._nodes.append(node)
         self._uses_gelu = True
         return output_name
+
+    def _dec_LayerNorm3(self, tree: SExprNode) -> str:
+        """Decode LayerNorm3 into ONNX LayerNormalization (opset 17).
+
+        This is the native LayerNormalization encoding (not the decomposed
+        9-op fusion pattern from the old LayerNorm constructor).
+
+        Args (from egglog constructor):
+            input, scale, bias, epsilon (f64), axis (i64)
+        """
+        c = tree.children
+        input_val = self._decode_node(c[0])
+        scale_val = self._decode_node(c[1])
+        bias_val = self._decode_node(c[2])
+        epsilon = float(c[3])
+        axis = int(c[4])
+
+        inputs = [input_val, scale_val]
+        if bias_val:  # not NoBias
+            inputs.append(bias_val)
+
+        output_name = self._fresh_name("layernorm")
+        node = helper.make_node(
+            "LayerNormalization",
+            inputs,
+            [output_name],
+            axis=axis,
+            epsilon=epsilon,
+        )
+        self._nodes.append(node)
+        self._uses_layernorm = True
+        return output_name
+
+    def _dec_BiasGelu(self, tree: SExprNode) -> str:
+        """Decode BiasGelu into com.microsoft.BiasGelu (ORT contrib op).
+
+        This fuses Add(bias, x) + GELU into a single optimized CUDA kernel.
+        ORT's CUDA EP has a dedicated kernel for this pattern.
+
+        Args (from egglog constructor):
+            input, bias
+        """
+        c = tree.children
+        input_val = self._decode_node(c[0])
+        bias_val = self._decode_node(c[1])
+
+        output_name = self._fresh_name("biasgelu")
+        node = helper.make_node(
+            "BiasGelu",
+            [input_val, bias_val],
+            [output_name],
+            domain="com.microsoft",
+        )
+        self._nodes.append(node)
+        self._uses_ms_domain = True
+        return output_name
+
+    def _dec_SkipLayerNorm(self, tree: SExprNode) -> str:
+        """Decode SkipLayerNorm into com.microsoft.SkipLayerNormalization.
+
+        This fuses Add(skip, x) + LayerNorm into a single CUDA kernel.
+        ORT's CUDA EP has a dedicated fused kernel for this pattern.
+
+        The SkipLayerNormalization op outputs:
+          - output[0]: normalized result
+          - output[1] (optional): skip + input sum (before normalization)
+
+        We emit output[1] as well since it may be needed as the skip
+        connection for the next residual block.
+
+        Args (from egglog constructor):
+            input, skip, scale, bias, epsilon (f64), axis (i64)
+        """
+        c = tree.children
+        input_val = self._decode_node(c[0])
+        skip_val = self._decode_node(c[1])
+        scale_val = self._decode_node(c[2])
+        bias_val = self._decode_node(c[3])
+        epsilon = float(c[4])
+        # axis = int(c[5])  # ORT SkipLayerNorm always normalizes over last axis
+
+        inputs = [input_val, skip_val, scale_val]
+        if bias_val:
+            inputs.append(bias_val)
+
+        output_name = self._fresh_name("skiplayernorm")
+        # ORT's SkipLayerNormalization has 3 optional outputs:
+        # output, mean (unused), inv_std_var (unused)
+        # We use output[0] (normalized) + skip sum via output[3] (input_skip_bias_sum)
+        # Actually the standard interface is just: output, skip_input_bias_sum (2 outputs)
+        node = helper.make_node(
+            "SkipLayerNormalization",
+            inputs,
+            [output_name, "", "", output_name + "_skip_sum"],
+            domain="com.microsoft",
+            epsilon=epsilon,
+        )
+        self._nodes.append(node)
+        self._uses_ms_domain = True
+        return output_name
+
+    def _dec_Attention(self, tree: SExprNode) -> str:
+        """Decode Attention into com.microsoft.Attention (ORT contrib op).
+
+        Fuses the entire multi-head causal self-attention pattern into a
+        single optimized CUDA kernel.
+
+        Args (from egglog constructor):
+            input, W_qkv, bias, q_shape, unidirectional
+        """
+        c = tree.children
+        input_val = self._decode_node(c[0])
+        w_qkv_val = self._decode_node(c[1])
+        bias_val = self._decode_node(c[2])
+        q_shape_val = self._decode_node(c[3])
+        unidirectional = int(c[4])
+
+        # Extract num_heads from q_shape constant (shape[2])
+        num_heads = self._get_num_heads_from_shape(q_shape_val)
+
+        output_name = self._fresh_name("attention")
+        node = helper.make_node(
+            "Attention",
+            [input_val, w_qkv_val, bias_val],
+            [output_name],
+            domain="com.microsoft",
+            num_heads=num_heads,
+            unidirectional=unidirectional,
+        )
+        self._nodes.append(node)
+        self._uses_ms_domain = True
+        return output_name
+
+    def _get_num_heads_from_shape(self, shape_name: str) -> int:
+        """Extract num_heads from a reshape shape tensor (index 2).
+
+        The q_shape tensor has value like [batch, seq, num_heads, head_dim].
+        """
+        # Try original model initializers first
+        if shape_name in self._init_index:
+            idx = self._init_index[shape_name]
+            tensor = self.original_model.graph.initializer[idx]
+            arr = numpy_helper.to_array(tensor)
+            if len(arr) >= 3:
+                return int(arr[2])
+        # Try Constant nodes in original graph
+        for node in self.original_model.graph.node:
+            if node.op_type == "Constant" and node.output[0] == shape_name:
+                for attr in node.attribute:
+                    if attr.name == "value" and attr.t:
+                        arr = numpy_helper.to_array(attr.t)
+                        if len(arr) >= 3:
+                            return int(arr[2])
+        # Default: 12 heads (common for BERT/GPT-2 base)
+        return 12
+
+    def _dec_Where3(self, tree: SExprNode) -> str:
+        """Decode Where3 into ONNX Where node."""
+        c = tree.children
+        cond_val = self._decode_node(c[0])
+        x_val = self._decode_node(c[1])
+        y_val = self._decode_node(c[2])
+
+        output_name = self._fresh_name("where")
+        node = helper.make_node(
+            "Where",
+            [cond_val, x_val, y_val],
+            [output_name],
+        )
+        self._nodes.append(node)
+        return output_name
+
+    def _dec_Split3_0(self, tree: SExprNode) -> str:
+        """Decode Split3_0: first output of a 3-way split."""
+        return self._dec_split3(tree, 0)
+
+    def _dec_Split3_1(self, tree: SExprNode) -> str:
+        """Decode Split3_1: second output of a 3-way split."""
+        return self._dec_split3(tree, 1)
+
+    def _dec_Split3_2(self, tree: SExprNode) -> str:
+        """Decode Split3_2: third output of a 3-way split."""
+        return self._dec_split3(tree, 2)
+
+    def _dec_split3(self, tree: SExprNode, idx: int) -> str:
+        """Shared decoder for Split3_0/1/2.
+
+        Creates the ONNX Split node on first encounter (idx=0) and reuses
+        it for subsequent outputs (idx=1, 2). Uses a cache keyed by the
+        input expression identity to find the shared Split node.
+        """
+        c = tree.children
+        input_val = self._decode_node(c[0])
+        sizes_val = self._decode_node(c[1])
+        axis = int(c[2])
+
+        # Cache key: the Split is shared across Split3_0/1/2 with same args
+        cache_key = f"_split3_{input_val}_{sizes_val}_{axis}"
+
+        if cache_key not in self._decoded_cache:
+            # Create the Split node with 3 outputs
+            out0 = self._fresh_name("split3")
+            out1 = self._fresh_name("split3")
+            out2 = self._fresh_name("split3")
+            node = helper.make_node(
+                "Split",
+                [input_val, sizes_val],
+                [out0, out1, out2],
+                axis=axis,
+            )
+            self._nodes.append(node)
+            self._decoded_cache[cache_key] = (out0, out1, out2)
+
+        outputs = self._decoded_cache[cache_key]
+        return outputs[idx]
 
     def _dec_FusedConvBN(self, tree: SExprNode) -> str:
         """Materialise FusedConvBN as a single Conv with fused weights.

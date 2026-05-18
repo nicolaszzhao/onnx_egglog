@@ -60,8 +60,8 @@ _ALL_STD_PASSES = onnxoptimizer.get_available_passes()
 _SAFE_STD_PASSES = onnxoptimizer.get_fuse_and_elimination_passes()
 
 # Number of inference runs (GPU providers get extra warmup for context init)
-WARMUP_RUNS = 5
-WARMUP_RUNS_GPU = 10
+WARMUP_RUNS = 10
+WARMUP_RUNS_GPU = 30
 TIMED_RUNS = 50
 
 # ORT optimization levels to benchmark
@@ -183,10 +183,15 @@ def _bert_inputs() -> dict[str, np.ndarray]:
     }
 
 
+def _gpt2_inputs() -> dict[str, np.ndarray]:
+    return {"input_ids": np.random.randint(0, 50257, (1, 64)).astype(np.int64)}
+
+
 MODELS = [
     ModelConfig("ResNet50", MODEL_DIR / "resnet50_v1.onnx", _resnet_inputs),
     ModelConfig("YOLO_v11n", MODEL_DIR / "yolo11n.onnx", _yolo_inputs),
     ModelConfig("BERT-Large", MODEL_DIR / "bert_large_squad.onnx", _bert_inputs),
+    ModelConfig("GPT2-Small", MODEL_DIR / "gpt2_small.onnx", _gpt2_inputs),
 ]
 
 
@@ -218,14 +223,19 @@ def _measure_latency(
     runs: int = TIMED_RUNS,
 ) -> np.ndarray:
     """Return array of per-run latencies in milliseconds."""
-    for _ in range(warmup):
+    print(f"        [warmup] Running {warmup} warmup iterations...", flush=True)
+    for i in range(warmup):
         sess.run(None, inputs)
+    print(f"        [warmup] Done.", flush=True)
 
+    print(f"        [timing] Running {runs} timed iterations...", flush=True)
     latencies = np.zeros(runs)
     for i in range(runs):
         t0 = time.perf_counter()
         sess.run(None, inputs)
         latencies[i] = (time.perf_counter() - t0) * 1000.0
+        if (i + 1) % 10 == 0:
+            print(f"        [timing] {i+1}/{runs} done (last: {latencies[i]:.2f} ms)", flush=True)
 
     return latencies
 
@@ -289,10 +299,12 @@ def benchmark_model(
     print(f"  {cfg.name}  |  {ort_level_name}  |  {prov_label}")
     print(f"{'='*70}")
 
+    print(f"    Loading model: {cfg.path.name}...", flush=True)
     original = onnx.load(str(cfg.path))
     inputs = cfg.input_fn()
     results: list[BenchmarkResult] = []
     n_nodes = len(original.graph.node)
+    print(f"    Model loaded: {n_nodes} nodes", flush=True)
 
     # For non-CPU providers, use CPU ground truth for error computation
     # This avoids conflating provider precision with optimization correctness
@@ -301,7 +313,9 @@ def benchmark_model(
     def _record(config: str, model_proto: onnx.ModelProto, opt_time: float,
                 ref_out: list[np.ndarray] | None = None) -> list[np.ndarray]:
         nc = len(model_proto.graph.node)
+        print(f"        [session] Creating ORT session ({config})...", flush=True)
         sess = _make_session(model_proto, ort_level, providers, is_gpu=is_gpu)
+        print(f"        [session] Running initial inference...", flush=True)
         outputs = sess.run(None, inputs)
         latencies = _measure_latency(sess, inputs, warmup=warmup)
 
@@ -332,14 +346,14 @@ def benchmark_model(
         return outputs
 
     # --- 1. Baseline ---
-    print(f"\n  [1/3] Baseline")
+    print(f"\n  [1/3] Baseline", flush=True)
     if is_cpu:
         baseline_out = _record("baseline", original, 0.0)
         cpu_ref = baseline_out
     else:
         # For non-CPU: compute CPU ground truth if not provided
         if cpu_baseline_out is None:
-            print("        (computing CPU ground truth for error reference)")
+            print("        (computing CPU ground truth for error reference)", flush=True)
             cpu_sess = _make_session(original, ort_level, ["CPUExecutionProvider"])
             cpu_baseline_out = cpu_sess.run(None, inputs)
         # Report baseline error vs CPU ground truth
@@ -347,18 +361,20 @@ def benchmark_model(
         cpu_ref = cpu_baseline_out
 
     # --- 2. Standard ---
-    print(f"\n  [2/3] Standard (onnx-optimizer)")
+    print(f"\n  [2/3] Standard (onnx-optimizer)", flush=True)
     t0 = time.time()
     std_model, passes_used = _std_optimize(original)
     std_time = time.time() - t0
-    print(f"        Passes: {passes_used}")
+    print(f"        Passes: {passes_used} (took {std_time:.2f}s)", flush=True)
     _record("standard", std_model, std_time, cpu_ref)
 
     # --- 3. Egglog-enhanced ---
-    print(f"\n  [3/3] Egglog-enhanced")
+    print(f"\n  [3/3] Egglog-enhanced", flush=True)
+    print(f"        [egglog] Starting equality saturation...", flush=True)
     t0 = time.time()
-    egg_model = egglog_optimize(original, max_iterations=10)
+    egg_model = egglog_optimize(original, max_iterations=10, extraction="ilp")
     egg_time = time.time() - t0
+    print(f"        [egglog] Optimization complete ({egg_time:.2f}s)", flush=True)
     _record("egglog", egg_model, egg_time, cpu_ref)
 
     return results, baseline_out

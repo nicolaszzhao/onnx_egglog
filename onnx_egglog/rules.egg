@@ -109,6 +109,20 @@
 (constructor Cast (OnnxOp i64) OnnxOp :cost 1)
 (constructor Clip (OnnxOp String String) OnnxOp :cost 1)
 
+;; --- Where (conditional select) ---
+(constructor Where3 (OnnxOp OnnxOp OnnxOp) OnnxOp :cost 2)
+
+;; --- Split (3-output, equal split) ---
+;; Split3_0/1/2: output index 0, 1, 2 of a 3-way split.
+;; Params: input, split_sizes, axis
+(constructor Split3_0 (OnnxOp OnnxOp i64) OnnxOp :cost 2)
+(constructor Split3_1 (OnnxOp OnnxOp i64) OnnxOp :cost 2)
+(constructor Split3_2 (OnnxOp OnnxOp i64) OnnxOp :cost 2)
+
+;; --- LayerNormalization (opset 17+) ---
+;; LayerNorm3: input, scale, bias, epsilon, axis
+(constructor LayerNorm3 (OnnxOp OnnxOp OnnxOp f64 i64) OnnxOp :cost 5)
+
 ;; --- Blackbox fallback (high cost to prefer known patterns) ---
 (constructor Opaque1 (String OnnxOp String) OnnxOp :cost 100)
 (constructor Opaque2 (String OnnxOp OnnxOp String) OnnxOp :cost 100)
@@ -145,6 +159,21 @@
 ;; Cost 3 vs decomposed: Div(2)+Erf(2)+Add(2)+Mul(2)+Mul(2) = 10  =>  saves 7
 ;; Params: input, sqrt2_tensor, one_tensor, half_tensor
 (constructor Gelu (OnnxOp OnnxOp OnnxOp OnnxOp) OnnxOp :cost 3)
+
+;; BiasGelu: fuses Add(bias, x) + Gelu into a single kernel.
+;; Corresponds to com.microsoft.BiasGelu in ORT CUDA EP.
+;; Cost 3 vs Add(2) + Gelu-decomposed(10) = 12  =>  saves 9
+;; Or vs Add(2) + Gelu(3) = 5 → saves 2 (eliminates a kernel launch)
+;; Params: input, bias
+(constructor BiasGelu (OnnxOp OnnxOp) OnnxOp :cost 2)
+
+;; SkipLayerNorm: fuses Add(skip, x) + LayerNorm into a single kernel.
+;; Corresponds to com.microsoft.SkipLayerNormalization in ORT CUDA EP.
+;; Outputs the normalised result. The skip-sum (Add result) is also
+;; available as a second output for downstream residual connections.
+;; Cost 4 vs Add(2) + LayerNorm3(5) = 7  =>  saves 3
+;; Params: input, skip, scale, bias, epsilon, axis
+(constructor SkipLayerNorm (OnnxOp OnnxOp OnnxOp OnnxOp f64 i64) OnnxOp :cost 4)
 
 ;; ---------------------------------------------------------------------------
 ;; 4b. Commutativity helpers
@@ -274,6 +303,84 @@
   (= x_scaled (Div x sqrt2))
 ) (
   (union outer_mul (Gelu x sqrt2 one half))
+))
+
+;; --- BiasGelu fusion ---
+;; Fuses Add(bias, x) + GELU into BiasGelu (com.microsoft.BiasGelu).
+;; This matches after the Gelu constructor is already in the e-graph.
+;; Pattern: Gelu(Add(bias, x), ...) → BiasGelu(x, bias)
+;; where bias is a Weight (static tensor).
+(rewrite
+  (Gelu (Add (Weight bname) x) sqrt2 one half)
+  (BiasGelu x (Weight bname)))
+(rewrite
+  (Gelu (Add x (Weight bname)) sqrt2 one half)
+  (BiasGelu x (Weight bname)))
+
+;; --- SkipLayerNorm fusion ---
+;; Fuses Add(skip, x) + LayerNorm3 into SkipLayerNorm.
+;; Pattern: LayerNorm3(Add(a, b), scale, bias, eps, axis) → SkipLayerNorm(a, b, scale, bias, eps, axis)
+;; Both operand orderings of Add are handled.
+(rewrite
+  (LayerNorm3 (Add skip x) scale bias eps axis)
+  (SkipLayerNorm skip x scale bias eps axis))
+(rewrite
+  (LayerNorm3 (Add x skip) scale bias eps axis)
+  (SkipLayerNorm x skip scale bias eps axis))
+
+;; --- Multi-Head Causal Self-Attention fusion ---
+;; Fuses the full multi-head attention pattern into com.microsoft.Attention.
+;; Pattern (bottom-up):
+;;   qkv     = Add(bias, MatMul(input, W_qkv))   [or Add(MatMul(...), bias)]
+;;   Q       = Transpose(Reshape(Split3_0(qkv, sizes, 2), q_shape), [0,2,1,3])
+;;   K^T     = Transpose(Reshape(Split3_1(qkv, sizes, 2), k_shape), [0,2,3,1])
+;;   V       = Transpose(Reshape(Split3_2(qkv, sizes, 2), v_shape), [0,2,1,3])
+;;   scores  = Mul(MatMul(Q, K^T), scale)        [commutative: scale * QK^T]
+;;   masked  = Where3(mask, neg_inf, scores)      [causal masking]
+;;   attn_w  = Softmax(masked, -1)
+;;   context = Transpose(MatMul(attn_w, V), [0,2,1,3])
+;;   output  = Reshape(context, out_shape)
+;;
+;; Fused: Attention(input, W_qkv, bias, q_shape, 1)
+;;   The decoder extracts num_heads from q_shape[2].
+;;   unidirectional=1 means causal (handles mask internally).
+;;
+;; Cost 5 vs unfused: MatMul(8)+Add(2)+Split3×3(6)+Reshape×4(4)+Transpose×4(16)
+;;   +MatMul(8)+Mul(2)+Where3(2)+Softmax(4)+MatMul(8) = 60  =>  saves 55 (92%)
+(constructor Attention (OnnxOp OnnxOp OnnxOp OnnxOp i64) OnnxOp :cost 5)
+
+;; The rule uses comm-add and comm-mul helpers to handle operand ordering.
+;; In the e-graph, comm-add(bias, MatMul(input, W)) will match regardless
+;; of whether the original was Add(bias, MatMul(...)) or Add(MatMul(...), bias).
+(rule (
+  ;; Final output: Reshape(Transpose(context, [0,2,1,3]), out_shape)
+  (= attn_out (Reshape
+    (Transpose attn_ctx
+      (ICons 0 (ICons 2 (ICons 1 (ICons 3 (INil))))))
+    out_shape))
+  ;; Context: MatMul(attn_weights, V)
+  (= attn_ctx (MatMul attn_w v_head))
+  ;; Attention weights: Softmax(masked_scores, -1)
+  (= attn_w (Softmax masked -1))
+  ;; Masked scores: Where3(mask, neg_inf, scaled_scores)
+  (= masked (Where3 mask neg_inf scaled))
+  ;; Scaled scores: Mul(QK^T, scale) — commutative
+  (= scaled (comm-mul qk_scores scale_val))
+  ;; QK^T: MatMul(Q_head, K_head_T)
+  (= qk_scores (MatMul q_head k_head_t))
+  ;; Q head: Transpose(Reshape(Split3_0(qkv), q_shape), [0,2,1,3])
+  (= q_head (Transpose (Reshape (Split3_0 qkv sizes 2) q_shape)
+    (ICons 0 (ICons 2 (ICons 1 (ICons 3 (INil)))))))
+  ;; K head transposed: Transpose(Reshape(Split3_1(qkv), k_shape), [0,2,3,1])
+  (= k_head_t (Transpose (Reshape (Split3_1 qkv sizes 2) k_shape)
+    (ICons 0 (ICons 2 (ICons 3 (ICons 1 (INil)))))))
+  ;; V head: Transpose(Reshape(Split3_2(qkv), v_shape), [0,2,1,3])
+  (= v_head (Transpose (Reshape (Split3_2 qkv sizes 2) v_shape)
+    (ICons 0 (ICons 2 (ICons 1 (ICons 3 (INil)))))))
+  ;; QKV combined: Add(bias, MatMul(input, W)) — commutative
+  (= qkv (comm-add bias_val (MatMul input w_qkv)))
+) (
+  (union attn_out (Attention input w_qkv bias_val q_shape 1))
 ))
 
 ;; ---------------------------------------------------------------------------
