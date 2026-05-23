@@ -187,11 +187,67 @@ def _gpt2_inputs() -> dict[str, np.ndarray]:
     return {"input_ids": np.random.randint(0, 50257, (1, 64)).astype(np.int64)}
 
 
+def _smollm2_inputs() -> dict[str, np.ndarray]:
+    """SmolLM2-135M: Llama architecture (30 layers, 3 KV heads, 64 head dim).
+
+    For initial inference without KV cache, past_sequence_length=0.
+    """
+    seq_len = 64
+    batch = 1
+    n_layers = 30
+    n_kv_heads = 3
+    head_dim = 64
+
+    inputs = {
+        "input_ids": np.random.randint(0, 49152, (batch, seq_len)).astype(np.int64),
+        "attention_mask": np.ones((batch, seq_len), dtype=np.int64),
+        "position_ids": np.arange(seq_len, dtype=np.int64).reshape(1, -1),
+    }
+    # Empty past KV cache (past_sequence_length=0)
+    for i in range(n_layers):
+        inputs[f"past_key_values.{i}.key"] = np.zeros(
+            (batch, n_kv_heads, 0, head_dim), dtype=np.float32
+        )
+        inputs[f"past_key_values.{i}.value"] = np.zeros(
+            (batch, n_kv_heads, 0, head_dim), dtype=np.float32
+        )
+    return inputs
+
+
+def _qwen25_inputs() -> dict[str, np.ndarray]:
+    """Qwen2.5-0.5B: Qwen architecture (24 layers, 2 KV heads, 64 head dim).
+
+    For initial inference without KV cache, past_sequence_length=0.
+    """
+    seq_len = 64
+    batch = 1
+    n_layers = 24
+    n_kv_heads = 2
+    head_dim = 64
+
+    inputs = {
+        "input_ids": np.random.randint(0, 151936, (batch, seq_len)).astype(np.int64),
+        "attention_mask": np.ones((batch, seq_len), dtype=np.int64),
+        "position_ids": np.arange(seq_len, dtype=np.int64).reshape(1, -1),
+    }
+    # Empty past KV cache (past_sequence_length=0)
+    for i in range(n_layers):
+        inputs[f"past_key_values.{i}.key"] = np.zeros(
+            (batch, n_kv_heads, 0, head_dim), dtype=np.float32
+        )
+        inputs[f"past_key_values.{i}.value"] = np.zeros(
+            (batch, n_kv_heads, 0, head_dim), dtype=np.float32
+        )
+    return inputs
+
+
 MODELS = [
     ModelConfig("ResNet50", MODEL_DIR / "resnet50_v1.onnx", _resnet_inputs),
     ModelConfig("YOLO_v11n", MODEL_DIR / "yolo11n.onnx", _yolo_inputs),
     ModelConfig("BERT-Large", MODEL_DIR / "bert_large_squad.onnx", _bert_inputs),
     ModelConfig("GPT2-Small", MODEL_DIR / "gpt2_small.onnx", _gpt2_inputs),
+    ModelConfig("SmolLM2-135M", MODEL_DIR / "smollm2_135m.onnx", _smollm2_inputs),
+    ModelConfig("Qwen2.5-0.5B", MODEL_DIR / "qwen25_05b.onnx", _qwen25_inputs),
 ]
 
 
@@ -372,10 +428,51 @@ def benchmark_model(
     print(f"\n  [3/3] Egglog-enhanced", flush=True)
     print(f"        [egglog] Starting equality saturation...", flush=True)
     t0 = time.time()
-    egg_model = egglog_optimize(original, max_iterations=10, extraction="ilp")
-    egg_time = time.time() - t0
-    print(f"        [egglog] Optimization complete ({egg_time:.2f}s)", flush=True)
-    _record("egglog", egg_model, egg_time, cpu_ref)
+    try:
+        egg_model = egglog_optimize(original, max_iterations=10, extraction="ilp")
+        egg_time = time.time() - t0
+        print(f"        [egglog] Optimization complete ({egg_time:.2f}s)", flush=True)
+        try:
+            _record("egglog", egg_model, egg_time, cpu_ref)
+        except Exception as e:
+            # Model may have custom ops that cause ORT session creation to fail
+            egg_time = time.time() - t0
+            nc = len(egg_model.graph.node)
+            print(f"        [egglog] Session creation failed: {e}", flush=True)
+            print(f"        [egglog] Recording optimization stats only (nodes: {nc})", flush=True)
+            results.append(BenchmarkResult(
+                model=cfg.name,
+                provider=provider_name,
+                ort_level=ort_level_name,
+                config="egglog",
+                node_count=nc,
+                opt_time_s=egg_time,
+                latency_mean_ms=float("nan"),
+                latency_std_ms=float("nan"),
+                latency_p50_ms=float("nan"),
+                latency_p95_ms=float("nan"),
+                latency_p99_ms=float("nan"),
+                max_error=float("nan"),
+                throughput_qps=float("nan"),
+            ))
+    except Exception as e:
+        egg_time = time.time() - t0
+        print(f"        [egglog] Optimization failed ({egg_time:.2f}s): {e}", flush=True)
+        results.append(BenchmarkResult(
+            model=cfg.name,
+            provider=provider_name,
+            ort_level=ort_level_name,
+            config="egglog",
+            node_count=n_nodes,
+            opt_time_s=egg_time,
+            latency_mean_ms=float("nan"),
+            latency_std_ms=float("nan"),
+            latency_p50_ms=float("nan"),
+            latency_p95_ms=float("nan"),
+            latency_p99_ms=float("nan"),
+            max_error=float("nan"),
+            throughput_qps=float("nan"),
+        ))
 
     return results, baseline_out
 

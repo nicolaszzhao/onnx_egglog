@@ -25,6 +25,9 @@ test = "PYTHONPATH=. pytest tests/ -v"
 benchmark = "python benchmark/run_benchmark.py"
 download-models = "python benchmark/download_models.py"
 
+[activation.env]
+LD_LIBRARY_PATH = "$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"
+
 # --- CUDA feature (Linux NVIDIA GPU) ---
 # Usage: pixi run -e cuda benchmark -- --provider cuda
 [feature.cuda]

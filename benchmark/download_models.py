@@ -1,9 +1,11 @@
-"""Download MLPerf Inference v6.0 small models for benchmarking.
+"""Download MLPerf Inference v6.0 small models and recent LLMs for benchmarking.
 
 Models:
   - ResNet50 v1.5 (image classification, opset 11)
   - BERT-Large (SQuAD v1.1 QA, fp32)
   - YOLO v11n (object detection, exported from Ultralytics)
+  - SmolLM2-135M (HuggingFace, 2024, Llama architecture: RoPE + RMSNorm + SwiGLU)
+  - Qwen2.5-0.5B (Alibaba, 2024, Qwen architecture: RoPE + RMSNorm + SwiGLU + GQA)
 """
 
 from __future__ import annotations
@@ -95,21 +97,156 @@ def _export_yolo() -> None:
         raise
 
 
+def _export_smollm2() -> None:
+    """Download SmolLM2-135M pre-exported ONNX model from HuggingFace Hub.
+
+    Architecture: Llama-based (RoPE + RMSNorm + SwiGLU activation).
+    This is architecturally distinct from GPT-2 which uses learned positional
+    embeddings, LayerNorm, and GELU activation.
+
+    Uses the MHA (Multi-Head Attention) variant for ONNX compatibility.
+    Source: onnx-community/SmolLM2-135M-Instruct-ONNX-MHA
+    """
+    smollm_path = MODEL_DIR / "smollm2_135m.onnx"
+    if smollm_path.exists():
+        size_mb = smollm_path.stat().st_size / (1024 * 1024)
+        print(f"  [skip] SmolLM2-135M already exists ({size_mb:.1f} MB)")
+        return
+
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    print("  Downloading SmolLM2-135M ONNX from HuggingFace Hub ...")
+
+    try:
+        from huggingface_hub import hf_hub_download
+
+        downloaded = hf_hub_download(
+            repo_id="onnx-community/SmolLM2-135M-Instruct-ONNX-MHA",
+            filename="onnx/model.onnx",
+            local_dir=str(MODEL_DIR / "_smollm2_tmp"),
+        )
+        # Move to standard location
+        import shutil
+        shutil.move(downloaded, str(smollm_path))
+        # Clean temp dir
+        tmp_dir = MODEL_DIR / "_smollm2_tmp"
+        if tmp_dir.exists():
+            shutil.rmtree(str(tmp_dir))
+
+        size_mb = smollm_path.stat().st_size / (1024 * 1024)
+        print(f"    Saved: {smollm_path} ({size_mb:.1f} MB)")
+
+    except Exception as e:
+        print(f"    ERROR: {e}")
+        raise
+
+
+def _export_qwen25() -> None:
+    """Download Qwen2.5-0.5B pre-exported ONNX model from HuggingFace Hub.
+
+    Architecture: Qwen2 (RoPE + RMSNorm + SwiGLU + Grouped Query Attention).
+    This uses a distinct architecture from GPT-2: rotary position embeddings
+    instead of learned, RMSNorm instead of LayerNorm, SwiGLU instead of GELU,
+    and grouped query attention instead of multi-head attention.
+
+    Source: onnx-community/Qwen2.5-0.5B
+    """
+    qwen_path = MODEL_DIR / "qwen25_05b.onnx"
+    if qwen_path.exists():
+        size_mb = qwen_path.stat().st_size / (1024 * 1024)
+        print(f"  [skip] Qwen2.5-0.5B already exists ({size_mb:.1f} MB)")
+        return
+
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    print("  Downloading Qwen2.5-0.5B ONNX from HuggingFace Hub ...")
+
+    try:
+        from huggingface_hub import hf_hub_download
+
+        downloaded = hf_hub_download(
+            repo_id="onnx-community/Qwen2.5-0.5B",
+            filename="onnx/model.onnx",
+            local_dir=str(MODEL_DIR / "_qwen25_tmp"),
+        )
+        # Move to standard location
+        import shutil
+        shutil.move(downloaded, str(qwen_path))
+        # Clean temp dir
+        tmp_dir = MODEL_DIR / "_qwen25_tmp"
+        if tmp_dir.exists():
+            shutil.rmtree(str(tmp_dir))
+
+        size_mb = qwen_path.stat().st_size / (1024 * 1024)
+        print(f"    Saved: {qwen_path} ({size_mb:.1f} MB)")
+
+    except Exception as e:
+        print(f"    ERROR: {e}")
+        raise
+
+
+def _export_qwen25() -> None:
+    """Download Qwen2.5-0.5B pre-exported ONNX model from HuggingFace Hub.
+
+    Architecture: Qwen2 (RoPE + RMSNorm + SwiGLU + Grouped Query Attention).
+    This uses a distinct architecture from GPT-2: rotary position embeddings
+    instead of learned, RMSNorm instead of LayerNorm, SwiGLU instead of GELU,
+    and grouped query attention instead of multi-head attention.
+
+    Source: onnx-community/Qwen2.5-0.5B
+    """
+    qwen_path = MODEL_DIR / "qwen25_05b.onnx"
+    if qwen_path.exists():
+        size_mb = qwen_path.stat().st_size / (1024 * 1024)
+        print(f"  [skip] Qwen2.5-0.5B already exists ({size_mb:.1f} MB)")
+        return
+
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    print("  Downloading Qwen2.5-0.5B ONNX from HuggingFace Hub ...")
+
+    try:
+        from huggingface_hub import hf_hub_download
+
+        downloaded = hf_hub_download(
+            repo_id="onnx-community/Qwen2.5-0.5B",
+            filename="onnx/model.onnx",
+            local_dir=str(MODEL_DIR / "_qwen25_tmp"),
+        )
+        # Move to standard location
+        import shutil
+        shutil.move(downloaded, str(qwen_path))
+        # Clean temp dir
+        tmp_dir = MODEL_DIR / "_qwen25_tmp"
+        if tmp_dir.exists():
+            shutil.rmtree(str(tmp_dir))
+
+        size_mb = qwen_path.stat().st_size / (1024 * 1024)
+        print(f"    Saved: {qwen_path} ({size_mb:.1f} MB)")
+
+    except Exception as e:
+        print(f"    ERROR: {e}")
+        raise
+
+
 def main() -> None:
     print("=" * 60)
-    print("MLPerf Inference v6.0 — Model Download")
+    print("MLPerf Inference v6.0 + Recent LLMs — Model Download")
     print("=" * 60)
 
     print(f"\nModel directory: {MODEL_DIR.resolve()}\n")
 
-    print("[1/3] ResNet50 v1.5 (opset 11)")
+    print("[1/5] ResNet50 v1.5 (opset 11)")
     _download(RESNET50_URL, RESNET50_PATH, "ResNet50 v1.5")
 
-    print("\n[2/3] BERT-Large SQuAD v1.1 (fp32)")
+    print("\n[2/5] BERT-Large SQuAD v1.1 (fp32)")
     _download(BERT_URL, BERT_PATH, "BERT-Large SQuAD")
 
-    print("\n[3/3] YOLO v11n (Ultralytics export)")
+    print("\n[3/5] YOLO v11n (Ultralytics export)")
     _export_yolo()
+
+    print("\n[4/5] SmolLM2-135M (HuggingFace, Llama architecture)")
+    _export_smollm2()
+
+    print("\n[5/5] Qwen2.5-0.5B (Alibaba, Qwen architecture)")
+    _export_qwen25()
 
     # Verify all models exist
     print("\n" + "=" * 60)
@@ -120,6 +257,8 @@ def main() -> None:
         ("ResNet50", RESNET50_PATH),
         ("BERT-Large", BERT_PATH),
         ("YOLO v11n", MODEL_DIR / "yolo11n.onnx"),
+        ("SmolLM2-135M", MODEL_DIR / "smollm2_135m.onnx"),
+        ("Qwen2.5-0.5B", MODEL_DIR / "qwen25_05b.onnx"),
     ]:
         if path.exists():
             size_mb = path.stat().st_size / (1024 * 1024)
