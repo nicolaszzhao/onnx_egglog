@@ -279,7 +279,7 @@ compute budget and engineering time.
 ### Software
 
 **onnx_egglog** (Python package, ~3,500 lines of code)
-**Repository:** https://github.com/nzz/onnx_egglog
+**Repository:** https://github.com/nicolaszzhao/onnx_egglog
 
 
 The system is organized into six components that form a complete pipeline

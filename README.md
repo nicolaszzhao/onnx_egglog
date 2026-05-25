@@ -2,7 +2,7 @@
 
 ONNX graph optimization via [egglog](https://github.com/egraphs-good/egglog) equality saturation.
 
-**Repository:** https://github.com/PLACEHOLDER/onnx_egglog
+**Repository:** https://github.com/nicolaszzhao/onnx_egglog
 
 ## Overview
 
