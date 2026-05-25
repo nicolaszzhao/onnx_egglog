@@ -209,7 +209,3 @@ All dependencies are managed by pixi. Key packages:
 | macOS ARM (Apple Silicon) | CPU, CoreML | `default` |
 | Linux x86-64 | CPU | `default` |
 | Linux x86-64 + NVIDIA GPU | CPU, CUDA, TensorRT | `cuda` |
-
-## License
-
-See repository for license details.
