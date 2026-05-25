@@ -3,6 +3,7 @@
 Models:
   - ResNet50 v1.5 (image classification, opset 11)
   - BERT-Large (SQuAD v1.1 QA, fp32)
+  - GPT-2 Small (decoder-only transformer, exported from HuggingFace Transformers)
   - YOLO v11n (object detection, exported from Ultralytics)
   - SmolLM2-135M (HuggingFace, 2024, Llama architecture: RoPE + RMSNorm + SwiGLU)
   - Qwen2.5-0.5B (Alibaba, 2024, Qwen architecture: RoPE + RMSNorm + SwiGLU + GQA)
@@ -97,6 +98,56 @@ def _export_yolo() -> None:
         raise
 
 
+def _export_gpt2() -> None:
+    """Export GPT-2 Small from HuggingFace Transformers -> ONNX.
+
+    Architecture: Standard transformer decoder (learned positional embeddings,
+    LayerNorm, GELU, Multi-Head Attention). 12 layers, 768 hidden dim, 12 heads.
+    """
+    gpt2_path = MODEL_DIR / "gpt2_small.onnx"
+    if gpt2_path.exists():
+        size_mb = gpt2_path.stat().st_size / (1024 * 1024)
+        print(f"  [skip] GPT-2 Small already exists ({size_mb:.1f} MB)")
+        return
+
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    print("  Exporting GPT-2 Small from HuggingFace Transformers ...")
+
+    try:
+        import torch
+        from transformers import AutoConfig, AutoModelForCausalLM
+
+        config = AutoConfig.from_pretrained("openai-community/gpt2")
+        config.use_cache = False  # Export without KV cache
+        model = AutoModelForCausalLM.from_pretrained(
+            "openai-community/gpt2", config=config
+        )
+        model.eval()
+
+        dummy_input = torch.randint(0, 50257, (1, 64))
+        with torch.no_grad():
+            torch.onnx.export(
+                model,
+                (dummy_input,),
+                str(gpt2_path),
+                input_names=["input_ids"],
+                output_names=["logits"],
+                dynamic_axes={
+                    "input_ids": {0: "batch_size", 1: "sequence_length"},
+                    "logits": {0: "batch_size", 1: "sequence_length"},
+                },
+                opset_version=17,
+                do_constant_folding=True,
+            )
+
+        size_mb = gpt2_path.stat().st_size / (1024 * 1024)
+        print(f"    Saved: {gpt2_path} ({size_mb:.1f} MB)")
+
+    except ImportError as e:
+        print(f"    ERROR: {e}. Requires torch and transformers.")
+        raise
+
+
 def _export_smollm2() -> None:
     """Download SmolLM2-135M pre-exported ONNX model from HuggingFace Hub.
 
@@ -183,49 +234,6 @@ def _export_qwen25() -> None:
         raise
 
 
-def _export_qwen25() -> None:
-    """Download Qwen2.5-0.5B pre-exported ONNX model from HuggingFace Hub.
-
-    Architecture: Qwen2 (RoPE + RMSNorm + SwiGLU + Grouped Query Attention).
-    This uses a distinct architecture from GPT-2: rotary position embeddings
-    instead of learned, RMSNorm instead of LayerNorm, SwiGLU instead of GELU,
-    and grouped query attention instead of multi-head attention.
-
-    Source: onnx-community/Qwen2.5-0.5B
-    """
-    qwen_path = MODEL_DIR / "qwen25_05b.onnx"
-    if qwen_path.exists():
-        size_mb = qwen_path.stat().st_size / (1024 * 1024)
-        print(f"  [skip] Qwen2.5-0.5B already exists ({size_mb:.1f} MB)")
-        return
-
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    print("  Downloading Qwen2.5-0.5B ONNX from HuggingFace Hub ...")
-
-    try:
-        from huggingface_hub import hf_hub_download
-
-        downloaded = hf_hub_download(
-            repo_id="onnx-community/Qwen2.5-0.5B",
-            filename="onnx/model.onnx",
-            local_dir=str(MODEL_DIR / "_qwen25_tmp"),
-        )
-        # Move to standard location
-        import shutil
-        shutil.move(downloaded, str(qwen_path))
-        # Clean temp dir
-        tmp_dir = MODEL_DIR / "_qwen25_tmp"
-        if tmp_dir.exists():
-            shutil.rmtree(str(tmp_dir))
-
-        size_mb = qwen_path.stat().st_size / (1024 * 1024)
-        print(f"    Saved: {qwen_path} ({size_mb:.1f} MB)")
-
-    except Exception as e:
-        print(f"    ERROR: {e}")
-        raise
-
-
 def main() -> None:
     print("=" * 60)
     print("MLPerf Inference v6.0 + Recent LLMs — Model Download")
@@ -233,19 +241,22 @@ def main() -> None:
 
     print(f"\nModel directory: {MODEL_DIR.resolve()}\n")
 
-    print("[1/5] ResNet50 v1.5 (opset 11)")
+    print("[1/6] ResNet50 v1.5 (opset 11)")
     _download(RESNET50_URL, RESNET50_PATH, "ResNet50 v1.5")
 
-    print("\n[2/5] BERT-Large SQuAD v1.1 (fp32)")
+    print("\n[2/6] BERT-Large SQuAD v1.1 (fp32)")
     _download(BERT_URL, BERT_PATH, "BERT-Large SQuAD")
 
-    print("\n[3/5] YOLO v11n (Ultralytics export)")
+    print("\n[3/6] GPT-2 Small (HuggingFace Transformers export)")
+    _export_gpt2()
+
+    print("\n[4/6] YOLO v11n (Ultralytics export)")
     _export_yolo()
 
-    print("\n[4/5] SmolLM2-135M (HuggingFace, Llama architecture)")
+    print("\n[5/6] SmolLM2-135M (HuggingFace, Llama architecture)")
     _export_smollm2()
 
-    print("\n[5/5] Qwen2.5-0.5B (Alibaba, Qwen architecture)")
+    print("\n[6/6] Qwen2.5-0.5B (Alibaba, Qwen architecture)")
     _export_qwen25()
 
     # Verify all models exist
@@ -256,6 +267,7 @@ def main() -> None:
     for name, path in [
         ("ResNet50", RESNET50_PATH),
         ("BERT-Large", BERT_PATH),
+        ("GPT-2 Small", MODEL_DIR / "gpt2_small.onnx"),
         ("YOLO v11n", MODEL_DIR / "yolo11n.onnx"),
         ("SmolLM2-135M", MODEL_DIR / "smollm2_135m.onnx"),
         ("Qwen2.5-0.5B", MODEL_DIR / "qwen25_05b.onnx"),

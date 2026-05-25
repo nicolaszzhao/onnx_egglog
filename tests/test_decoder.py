@@ -208,3 +208,93 @@ def test_upgrade_reduce_mean_opset18():
     assert len(axes_init) == 1
     axes_vals = numpy_helper.to_array(axes_init[0])
     assert list(axes_vals) == [-1]
+
+
+def test_decode_custom_domain_preserved():
+    """Opaque nodes with a custom domain must round-trip the domain correctly."""
+    X = helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 4, 8])
+    Y = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 4, 8])
+
+    custom = helper.make_node(
+        "RotaryEmbedding", ["input"], ["output"],
+        domain="com.microsoft", num_heads=4, interleaved=0,
+    )
+    graph = helper.make_graph([custom], "test", [X], [Y])
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid("", 17),
+            helper.make_opsetid("com.microsoft", 1),
+        ],
+    )
+
+    # Build attr_table as the encoder would
+    attr_table = {
+        "attrs_0": {
+            "_op_type": "RotaryEmbedding",
+            "_domain": "com.microsoft",
+            "_inputs": ["input"],
+            "_outputs": ["output"],
+            "num_heads": 4,
+            "interleaved": 0,
+        }
+    }
+
+    decoder = GraphDecoder(original_model=model, attr_table=attr_table)
+    sexpr = '(Opaque1 "RotaryEmbedding" (Input "input") "attrs_0")'
+    result = decoder.decode({"output": sexpr})
+
+    assert len(result.graph.node) == 1
+    node = result.graph.node[0]
+    assert node.op_type == "RotaryEmbedding"
+    assert node.domain == "com.microsoft"
+    # Attributes should be restored
+    attr_names = {a.name for a in node.attribute}
+    assert "num_heads" in attr_names
+    assert "interleaved" in attr_names
+
+
+def test_decode_tensor_attribute_preserved():
+    """Opaque nodes must round-trip TENSOR-type attributes (e.g. ConstantOfShape.value)."""
+    shape_input = helper.make_tensor_value_info("shape", TensorProto.INT64, [2])
+    output = helper.make_tensor_value_info("output", TensorProto.FLOAT, None)
+
+    val_tensor = numpy_helper.from_array(
+        np.array([-3.4028235e38], dtype=np.float32), name="value"
+    )
+    cos_node = helper.make_node(
+        "ConstantOfShape", ["shape"], ["output"], value=val_tensor
+    )
+
+    graph = helper.make_graph([cos_node], "test", [shape_input], [output])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+    # Build attr_table with TensorProto value (as the encoder now produces)
+    stored_tensor = onnx.TensorProto()
+    stored_tensor.CopyFrom(val_tensor)
+    attr_table = {
+        "attrs_0": {
+            "_op_type": "ConstantOfShape",
+            "_domain": "",
+            "_inputs": ["shape"],
+            "_outputs": ["output"],
+            "value": stored_tensor,
+        }
+    }
+
+    decoder = GraphDecoder(original_model=model, attr_table=attr_table)
+    sexpr = '(Opaque1 "ConstantOfShape" (Input "shape") "attrs_0")'
+    result = decoder.decode({"output": sexpr})
+
+    assert len(result.graph.node) == 1
+    node = result.graph.node[0]
+    assert node.op_type == "ConstantOfShape"
+
+    # The TENSOR attribute must be restored
+    found_value = False
+    for attr in node.attribute:
+        if attr.name == "value" and attr.type == onnx.AttributeProto.TENSOR:
+            restored = numpy_helper.to_array(attr.t)
+            np.testing.assert_allclose(restored, [-3.4028235e38], rtol=1e-6)
+            found_value = True
+    assert found_value, "TENSOR attribute 'value' not restored in decoded node"

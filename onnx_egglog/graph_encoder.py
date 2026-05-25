@@ -479,7 +479,7 @@ class GraphEncoder:
         """Store all attributes for a node under a unique ID."""
         attr_id = f"attrs_{self._attr_counter}"
         self._attr_counter += 1
-        attrs: dict[str, Any] = {"_op_type": node.op_type}
+        attrs: dict[str, Any] = {"_op_type": node.op_type, "_domain": node.domain}
         # Store all input names for decoder reconstruction
         attrs["_inputs"] = list(node.input)
         attrs["_outputs"] = list(node.output)
@@ -501,5 +501,9 @@ class GraphEncoder:
                     s.decode("utf-8") if isinstance(s, bytes) else s
                     for s in attr.strings
                 ]
+            elif attr.type == onnx.AttributeProto.TENSOR:
+                # Store TensorProto directly; the decoder will restore it.
+                attrs[attr.name] = onnx.TensorProto()
+                attrs[attr.name].CopyFrom(attr.t)
         self.attr_table[attr_id] = attrs
         return attr_id

@@ -201,3 +201,67 @@ def test_encode_6plus_inputs_warns(caplog):
     )
     # Should still produce valid Opaque5 encoding
     assert "Opaque5" in result.program
+
+
+def test_encode_custom_domain_preserved():
+    """Opaque encoding must store the node's domain in the attr_table."""
+    X = helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 4, 8])
+    Y = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 4, 8])
+
+    # Simulate a com.microsoft custom op (e.g. RotaryEmbedding)
+    custom = helper.make_node(
+        "RotaryEmbedding", ["input"], ["output"],
+        domain="com.microsoft", num_heads=4, interleaved=0,
+    )
+    graph = helper.make_graph(
+        [custom], "test", [X], [Y],
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid("", 17),
+            helper.make_opsetid("com.microsoft", 1),
+        ],
+    )
+
+    enc = GraphEncoder()
+    result = enc.encode(model.graph)
+
+    # Should be encoded as Opaque1 (single input)
+    assert "Opaque1" in result.program
+
+    # The attr_table must contain the domain
+    assert len(result.attr_table) == 1
+    attrs = list(result.attr_table.values())[0]
+    assert attrs["_domain"] == "com.microsoft"
+    assert attrs["_op_type"] == "RotaryEmbedding"
+    assert attrs["num_heads"] == 4
+
+
+def test_encode_tensor_attribute_preserved():
+    """Opaque encoding must store TENSOR-type attributes (e.g. ConstantOfShape.value)."""
+    shape_input = helper.make_tensor_value_info("shape", TensorProto.INT64, [2])
+    output = helper.make_tensor_value_info("output", TensorProto.FLOAT, None)
+
+    val_tensor = numpy_helper.from_array(
+        np.array([-3.4028235e38], dtype=np.float32), name="value"
+    )
+    cos_node = helper.make_node(
+        "ConstantOfShape", ["shape"], ["output"], value=val_tensor
+    )
+
+    graph = helper.make_graph([cos_node], "test", [shape_input], [output])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+    enc = GraphEncoder()
+    result = enc.encode(model.graph)
+
+    # The attr_table must contain the TENSOR attribute
+    assert len(result.attr_table) == 1
+    attrs = list(result.attr_table.values())[0]
+    assert "value" in attrs, "TENSOR attribute 'value' missing from attr_table"
+    assert isinstance(attrs["value"], onnx.TensorProto), (
+        f"Expected TensorProto, got {type(attrs['value'])}"
+    )
+    restored = numpy_helper.to_array(attrs["value"])
+    np.testing.assert_allclose(restored, [-3.4028235e38], rtol=1e-6)

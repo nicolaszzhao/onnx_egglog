@@ -845,11 +845,14 @@ class GraphDecoder:
             inputs = full_inputs
 
         output_name = self._fresh_name(op_type.lower())
-        node = helper.make_node(op_type, inputs, [output_name])
+        domain = attrs.get("_domain", "")
+        node = helper.make_node(op_type, inputs, [output_name], domain=domain)
         for k, v in attrs.items():
             if k.startswith("_"):
                 continue
-            if isinstance(v, int):
+            if isinstance(v, onnx.TensorProto):
+                node.attribute.append(helper.make_attribute(k, v))
+            elif isinstance(v, int):
                 node.attribute.append(helper.make_attribute(k, v))
             elif isinstance(v, float):
                 node.attribute.append(helper.make_attribute(k, v))
