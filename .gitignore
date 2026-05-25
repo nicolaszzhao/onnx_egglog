@@ -33,3 +33,10 @@ benchmark/models/
 # Pixi lock (platform-specific)
 pixi.lock
 yolo11n.pt
+
+.pytest_cache
+.coverage
+htmlcov
+coverage.xml
+.mypy_cache
+.ruff_cache

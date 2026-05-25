@@ -1,7 +1,5 @@
 # Next Frontier AI Challenge -- Application
 
-**Repository:** https://github.com/PLACEHOLDER/onnx_egglog
-
 ## PROJECT TITLE AND SHORT DESCRIPTION [500 words max]
 
 **Title: Equality Saturation for Neural Network Graph Optimization**
@@ -281,6 +279,8 @@ compute budget and engineering time.
 ### Software
 
 **onnx_egglog** (Python package, ~3,500 lines of code)
+**Repository:** https://github.com/nzz/onnx_egglog
+
 
 The system is organized into six components that form a complete pipeline
 from ONNX model input to optimized ONNX model output:
