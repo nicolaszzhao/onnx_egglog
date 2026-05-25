@@ -1,5 +1,7 @@
 # Next Frontier AI Challenge -- Application
 
+**Repository:** https://github.com/PLACEHOLDER/onnx_egglog
+
 ## PROJECT TITLE AND SHORT DESCRIPTION [500 words max]
 
 **Title: Equality Saturation for Neural Network Graph Optimization**
